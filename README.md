@@ -130,6 +130,8 @@ Then reload the window.
   - Clawd settings can only be set in your user settings, not by a repo's `.vscode/settings.json`.
 - **Context meter:** a ring that shows how full the context window is. Click it to run `/compact`. Long chats compact on their own at about 500k tokens (**`clawd.autoCompactAt`**).
 - **Usage in the status bar:** your 5-hour and weekly plan usage, as Claude Code reports it with each reply. A percentage appears from 70%, yellow at 80% and red at 95%. Click it for details. Turn on **`clawd.pollUsage`** to also refresh it every 2 minutes, so usage from other Claude sessions shows up without sending a message.
+- **Remote Control per chat:** turn on **Remote Control** in the model menu (or **Clawd: Toggle Remote Control for This Chat**) to continue that chat from claude.ai/code or the Claude app while VS Code is open. A bar above the input shows its status with **Open**, **Copy link** and **Turn off**. It stays on when you switch chats and comes back when you reopen the chat. Needs a Claude Code login that allows Remote Control.
+- **A Claude account per chat** (say, office in one chat and personal in another): pick it under **Account** in the model menu, with **Clawd: Switch Claude Account**, or from the account name on the usage card. The chat uses it from its next message, keeps it when reopened, and new chats start on the last one picked. The model pill tags chats that aren't on Claude Code's login, and the usage card and status bar show the usage of the chat you're looking at. **Add account…** offers two ways in. **Full login** (recommended) runs `claude auth login` in a terminal; sign in with the other subscription in the browser, and Remote Control and the usage page work for it. Its login is kept in its own Claude Code folder, which links everything else (chats, settings, skills) to `~/.claude`. **Token** runs `claude setup-token`; paste the token it prints (kept in VS Code's secret storage). It can chat, but not use Remote Control. Chat history is shared across accounts, and **Claude Code login** is the account the terminal uses.
 
 ### Watching Claude work
 
@@ -167,12 +169,15 @@ Turn on **Browser tools** in the model menu (or set **`clawd.browser`** to `wind
 | Command | Shortcut |
 |---|---|
 | Focus the chat | Ctrl+Shift+Alt+I |
+| Hide the current chat tab (again: show hidden tabs) | Ctrl+Shift+Alt+H |
 | Add Selection to Clawd Chat | Ctrl+Shift+Alt+L |
 | New Chat, Chat History, Rename Chat, Delete Chat | |
 | Add Files & Folders to Chat, Add to Clawd Chat | |
 | Keep All Agent Changes, Undo All Agent Changes | |
 | Export Chat as Markdown, Open Chat in Editor, Open in New Tab | |
 | Write Commit Message with Clawd, Show Plan Usage, Show Claude's Browser | |
+| Log In to Claude (runs `claude auth login`; a login error in a chat also shows a **Log in** button) | |
+| Switch Claude Account (add, switch or remove a Claude subscription account) | |
 
 ## Settings
 

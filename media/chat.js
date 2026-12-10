@@ -113,7 +113,27 @@ const box = h("div", { class: "box" },
   dropOverlay, editBar, chips, input, slash,
   h("div", { class: "toolbar" }, modeBtn, modelBtn, h("span", { class: "grow" }), meterBtn, sendBtn, stopBtn),
 );
-const composer = h("div", { id: "composer" }, recentPanel, tasksPanel, todosPanel, queuePanel, changesPanel, box,
+// Remote Control: this chat can be continued from claude.ai/code or the Claude app while it's on
+const remotePanel = h("div", { class: "remote-bar hidden" });
+const remoteOn = () => !!shown?.remote && !["off", "error"].includes(shown.remote.status);
+const REMOTE_TEXT = { connecting: "Remote Control: connecting…", connected: "Remote Control on · claude.ai and the Claude app",
+  paused: "Remote Control reconnects with this chat's next message" };
+function renderRemote() {
+  if (cur !== shown) return;
+  const r = cur.remote, on = r && r.status !== "off";
+  remotePanel.classList.toggle("hidden", !on);
+  if (!on) return remotePanel.replaceChildren();
+  remotePanel.className = `remote-bar ${r.status}`;
+  remotePanel.replaceChildren(h("span", { class: "dot" }), icon("broadcast"),
+    h("span", { class: "ellipsis grow", title: r.error || r.url || "" }, r.status === "error" ? r.error : REMOTE_TEXT[r.status] || ""),
+    // "" not false/undefined: h() would print those as text
+    r.url && r.status !== "error" ? h("button", { class: "link-btn", title: r.url, onclick: () => send({ type: "openRemote" }) }, "Open") : "",
+    r.url && r.status !== "error" ? h("button", { class: "icon-btn", title: "Copy link", onclick: () => send({ type: "copyRemote" }) }, icon("copy")) : "",
+    r.status === "error"
+      ? h("button", { class: "icon-btn", title: "Dismiss", onclick: () => { cur.remote = null; renderRemote(); renderToolbar(); } }, icon("close"))
+      : h("button", { class: "link-btn", title: "Turn Remote Control off for this chat", onclick: () => send({ type: "setRemote", on: false }) }, "Turn off"));
+}
+const composer = h("div", { id: "composer" }, recentPanel, tasksPanel, todosPanel, queuePanel, changesPanel, remotePanel, box,
   h("div", { class: "footer" }, policyBtn, h("span", { class: "grow" }), h("span", { class: "muted hint", title: "VS Code doesn't let panels like this one take drops (on Windows and macOS, holding Shift while dropping works). To drag files from the Explorer, use @clawd in the Chat panel: the same chat, opened here with Continue in Clawd. Or right-click files in the Explorer → Add to Clawd Chat." }, "/ for commands · drag files into @clawd")));
 // In an editor tab VS Code's title bar is far away, so the tab gets its own header: title, history, new chat, more.
 const inTab = "tab" in document.body.dataset;
@@ -121,6 +141,8 @@ const headTitle = h("span", { class: "ellipsis head-title", title: "Double-click
 const MORE = [
   { value: "renameChat", label: "Rename", icon: "edit" },
   { value: "usage", label: "Plan usage", icon: "pulse" },
+  { value: "switchAccount", label: "Switch account", icon: "account" },
+  { value: "toggleRemote", label: "Remote Control on/off", icon: "broadcast" },
   { value: "exportChat", label: "Export as Markdown", icon: "export" },
   { value: "diffHead", label: "Compare with last commit", icon: "git-compare" },
   { value: "deleteChat", label: "Delete", icon: "trash" },
@@ -134,6 +156,23 @@ const tabHead = inTab && h("div", { class: "tab-head" }, headTitle,
   h("button", { class: "icon-btn", title: "New chat", onclick: () => send({ type: "newChat" }) }, icon("add")),
   moreBtn);
 $("#app").append(...(inTab ? [tabHead] : []), tabsBar, composer);
+
+// Hide a tab (Ctrl+Shift+Alt+H): the chat on screen leaves the tab row, still open and running, and the next one shows.
+// It looks closed; pressing the shortcut again brings every hidden tab back. Showing a hidden chat (History, a
+// notification) brings it back too.
+function toggleHideTab() {
+  const hidden = [...chats.values()].filter((c) => c.hiddenTab);
+  if (hidden.length) { for (const c of hidden) c.hiddenTab = false; return renderTabs(); }
+  if (shown) hideTab(shown);
+}
+// Middle-click on a tab does this too: the chat looks closed, and the shortcut brings it back.
+function hideTab(c) {
+  const next = [...chats.values()].find((x) => x !== c && !x.hiddenTab);
+  if (!next) return; // the only chat in view: nothing to show instead
+  c.hiddenTab = true;
+  if (c === shown) showChat(next.key, true);
+  else renderTabs();
+}
 
 // ---------- dropdown menus ----------
 let openMenu = null;
@@ -223,6 +262,8 @@ function setSetting(key, value) {
   renderToolbar();
 }
 
+const accountLabel = () => (S.accountId && S.accounts?.find((a) => a.id === S.accountId)?.label) || "Claude Code login";
+
 function currentModel() {
   return S.models.find((m) => m.value === S.model) || { value: S.model, displayName: S.model };
 }
@@ -234,7 +275,9 @@ function renderToolbar() {
   const name = model.value === "default" && model.description ? model.description.split(" · ")[0] : (model.displayName || model.value);
   modelBtn.replaceChildren(name, S.effort && h("span", { class: "muted" }, EFFORT_LABEL[S.effort] || S.effort),
     S.ultracode ? h("span", { class: "muted", title: "Ultracode on" }, icon("rocket")) : "",
-    S.browser ? h("span", { class: "muted", title: "Browser tools on" }, icon("globe")) : "", icon("chevron-down", "chev"));
+    S.browser ? h("span", { class: "muted", title: "Browser tools on" }, icon("globe")) : "",
+    S.accountId ? h("span", { class: "account-tag", title: `This chat uses ${accountLabel()}` }, accountLabel().split("@")[0]) : "",
+    shown?.remote?.status === "connected" ? h("span", { class: "remote-on", title: "Remote Control on" }, icon("broadcast")) : "", icon("chevron-down", "chev"));
   const policy = POLICIES.find((p) => p.value === S.policy) || POLICIES[0];
   policyBtn.replaceChildren(icon(policy.icon), policy.label, icon("chevron-down", "chev"));
   policyBtn.classList.toggle("danger", S.policy === "bypass");
@@ -273,6 +316,15 @@ modelBtn.onclick = () => {
     // Settings → Clawd → Browser, for every chat; running chats switch on their next message
     { value: "browser", label: "Browser tools", icon: "globe", title: "Let Claude open and use web pages in its own Chrome (every chat, from the next message)",
       toggle: !!S.browser, onToggle: (on) => setSetting("browser", on) },
+    // this chat only: continue it from claude.ai/code or the Claude app while this window is open
+    { value: "remote", label: "Remote Control", icon: "broadcast", title: "Continue this chat from claude.ai/code or the Claude app (this chat only)",
+      toggle: remoteOn(), onToggle: (on) => send({ type: "setRemote", on }) },
+    // this chat's Claude account (new chats start on the last one picked)
+    { value: "account", label: "Account", icon: "account", hint: accountLabel().split("@")[0], sub: {
+      options: [{ value: "", label: "Claude Code login", title: "The account `claude auth login` saved, as in the terminal" },
+        ...(S.accounts || []).map((a) => ({ value: a.id, label: a.label })),
+        { sep: true }, { value: "add", label: "Add account…", icon: "add" }],
+      current: S.accountId || "", onPick: (v) => send(v === "add" ? { type: "addAccount" } : { type: "useAccount", id: v }) } },
     more.length && { sep: true },
     more.length && { value: "more", label: "More models", sub: {
       options: more.map((m) => ({ value: m.value, label: m.displayName || m.value, title: m.description })), current: cur, onPick: pick } },
@@ -941,11 +993,22 @@ function turnChanges(t) {
   actions ? actions.before(card) : t.body.append(card);
 }
 
-function errorBox(text) {
+function errorBox(text, auth) {
   const t = ensureTurn();
   t.text = null;
-  t.body.append(h("div", { class: "error-box" }, icon("error"), h("div", {}, text)));
+  // a login problem: Log in runs Claude Code's sign-in, then "loggedIn" turns this into Retry
+  const actions = auth && h("div", { class: "error-actions" },
+    h("button", { class: "primary small", onclick: (e) => { e.currentTarget.disabled = true; e.currentTarget.textContent = "Waiting for the browser…"; send({ type: "login" }); } }, icon("account"), " Log in"));
+  t.body.append(h("div", { class: `error-box ${auth ? "auth" : ""}` }, icon("error"), h("div", { class: "grow" }, h("div", {}, text), actions)));
   scrollDown();
+}
+function loggedIn(who) {
+  for (const box of document.querySelectorAll(".error-box.auth:not(.fixed)")) {
+    box.classList.add("fixed");
+    const retry = box.parentElement?.querySelector('[title="Retry this message"]');
+    box.querySelector(".error-actions")?.replaceChildren(h("span", { class: "muted" }, icon("check"), ` Logged in${who ? " as " + who : ""}`),
+      retry && h("button", { class: "primary small", onclick: () => retry.click() }, icon("refresh"), " Retry"));
+  }
 }
 
 // ---------- approvals ----------
@@ -1327,9 +1390,13 @@ function renderUsage() {
       h("span", { class: "muted" }, u.usingOverage ? "In use" : u.overage === "rejected" ? "Off" : u.overage ? "Available" : "–")));
   }
   usageCard.replaceChildren(
-    h("div", { class: "usage-head" }, logo("head-logo"), h("b", {}, "Clawd"), S.plan && h("span", { class: "plan" }, S.plan), h("span", { class: "grow" }),
+    h("div", { class: "usage-head" }, logo("head-logo"), h("b", {}, "Clawd"), S.plan && h("span", { class: "plan" }, S.plan),
+      h("span", { class: "grow" }),
       h("button", { class: "primary small", onclick: () => send({ type: "openUsagePage" }) }, "Manage"),
       h("button", { class: "icon-btn", title: "Close", onclick: () => usageCard.classList.add("hidden") }, icon("close"))),
+    // its own row: an email doesn't fit beside the title in a sidebar
+    h("button", { class: "account-row", title: `${S.account || "Claude Code login"}: switch this chat's Claude account`, onclick: () => send({ type: "switchAccount" }) },
+      icon("account"), h("span", { class: "ellipsis grow" }, S.account || "Claude Code login"), h("span", { class: "muted small" }, "Switch"), icon("chevron-down")),
     ...rows,
     // without clawd.pollUsage the only source is Claude Code's own reading, which comes with each reply
     h("div", { class: "usage-foot muted small" }, icon("info"), h("span", { class: "grow" }, S.usageLoading ? "Loading your usage…"
@@ -1434,6 +1501,7 @@ function setDraft(c, text, items) {
 function showChat(key, tell) {
   histAt = -1; // recall restarts from the newly shown chat
   const c = chats.get(key) || makeChat(key);
+  c.hiddenTab = false; // shown again: back in the row
   swapDraft(shown && chats.has(shown.key) ? shown : null, c);
   mention = null; // the @ menu belonged to the chat being left
   slashIndex = 0;
@@ -1450,6 +1518,7 @@ function showChat(key, tell) {
   renderQueue();
   renderMeter();
   renderChanges();
+  renderRemote();
   if (caughtUp) scrollDown(true);
   placeThumb();
   closeFind();
@@ -1469,19 +1538,20 @@ function closeChat(key) {
 
 function renderTabs() {
   if (inTab) headTitle.textContent = shown?.title || "New chat";
-  tabsBar.classList.toggle("hidden", chats.size < 2);
-  if (chats.size < 2) return;
-  tabsBar.replaceChildren(...[...chats.values()].map((c) => {
+  const visible = [...chats.values()].filter((c) => !c.hiddenTab).length;
+  tabsBar.classList.toggle("hidden", visible < 2); // like a closed chat: one left looks like one chat
+  if (visible < 2) return;
+  tabsBar.replaceChildren(...[...chats.values()].filter((c) => !c.hiddenTab).map((c) => {
     const state = c.attention ? icon("bell-dot", "attn") : c.busy || c.tasks.length ? icon("loading", "spin")
       : c.unread ? h("span", { class: "dot", title: "New reply" }) : icon("comment-discussion", "muted");
     return h("div", { class: `chat-tab ${c === shown ? "active" : ""}`, role: "tab", tabindex: "0", "aria-selected": String(c === shown), title: (c.title || "New chat") + " · double-click to rename",
       onclick: () => c !== shown && showChat(c.key, true), ondblclick: () => send({ type: "renameChat", chat: c.key }),
-      // middle-click closes, like editor tabs; mousedown is stopped too so it doesn't start autoscroll
+      // middle-click hides it (Ctrl+Shift+Alt+H brings it back); mousedown is stopped too so it doesn't start autoscroll
       onmousedown: (e) => e.button === 1 && e.preventDefault(),
-      onauxclick: (e) => { if (e.button === 1) { e.preventDefault(); send({ type: "closeChat", chat: c.key }); } } },
+      onauxclick: (e) => { if (e.button === 1) { e.preventDefault(); hideTab(c); } } },
       state, h("span", { class: "ellipsis" }, c.title || "New chat"),
       h("button", { class: "icon-btn close", title: "Close chat", "aria-label": `Close chat: ${c.title || "New chat"}`, onclick: (e) => { e.stopPropagation(); send({ type: "closeChat", chat: c.key }); } }, icon("close")));
-  }));
+  })); // hidden tabs leave no trace: only the shortcut brings them back
 }
 
 // ---------- messages from the extension ----------
@@ -1525,11 +1595,14 @@ function handle(m) {
     case "status": if (turn) working(true, m.text); return;
     case "fileResults": if (mention && m.q === mention.q) { mention.items = m.items; mention.index = 0; renderSlash(); } return;
     case "agentProgress": { const row = stepRow(m.toolUseId); if (row && m.text) row.title = m.text; return; }
-    case "settings": Object.assign(S, { model: m.model, effort: m.effort, ultracode: m.ultracode, browser: m.browser, mode: m.mode, policy: m.policy, agents: m.agents || [] }); return renderToolbar();
+    case "settings": Object.assign(S, { model: m.model, effort: m.effort, ultracode: m.ultracode, browser: m.browser, mode: m.mode, policy: m.policy, agents: m.agents || [], accountId: m.account || "", accounts: m.accounts || [] }); return renderToolbar();
+    case "remote": cur.remote = m; renderRemote(); return cur === shown && renderToolbar();
     case "init": S.models = m.models; S.commands = m.commands; return renderToolbar();
-    case "usage": S.usage = m.usage; S.plan = m.plan; S.pollUsage = m.poll; return renderUsage();
+    case "usage": S.usage = m.usage; S.plan = m.plan; S.pollUsage = m.poll; S.account = m.account; return renderUsage();
+    case "toggleHideTab": return toggleHideTab();
     case "showUsage": renderUsage(); usageCard.classList.toggle("hidden"); return;
     case "usageLoading": S.usageLoading = m.on; return renderUsage();
+    case "loggedIn": return loggedIn(m.who);
     case "activeFile": S.active = m.file; return renderChips();
     case "addContext": return addItems(m.items);
     case "quickAction": { // Explain / Fix / Tests or a code block's Apply: sent as is, the draft in the input stays
@@ -1567,7 +1640,7 @@ function handle(m) {
       permissionCard(m);
       if (cur !== shown) { cur.attention = true; renderTabs(); } // waiting on the user in a background chat
       return;
-    case "error": return errorBox(m.text);
+    case "error": return errorBox(m.text, m.auth);
     case "done":
       finalize(m.ms);
       setBusy(false);
@@ -1652,7 +1725,7 @@ function handle(m) {
       if (cur === shown && !findBar.classList.contains("hidden")) { runFind(true); loadOlder(cur, true); } // find searches the whole chat
       return fillOlder(cur);
     }
-    case "tabState": return vscode.setState({ ...vscode.getState(), sessionId: m.sessionId }); // an editor tab reopens this chat after a reload
+    case "tabState": return vscode.setState({ ...vscode.getState(), sessionId: m.sessionId, cwd: m.cwd }); // an editor tab reopens this chat after a reload
     case "draft": { // the unsent message from before a reload; never over something typed since
       const images = (m.images || []).map((i) => ({ ...i, url: `data:${i.mediaType};base64,${i.data}` }));
       if (cur !== shown) { if (!cur.draft.text && !cur.draft.images.length) cur.draft = { ...cur.draft, text: m.text || "", items: m.items || [], images }; }

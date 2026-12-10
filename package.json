@@ -2,7 +2,7 @@
   "name": "clawd",
   "displayName": "Clawd — Agent Sidebar for Claude Code",
   "description": "A coding agent in the secondary sidebar, powered by your local Claude Code CLI and its login.",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "publisher": "prince-terabits",
   "repository": { "type": "git", "url": "https://github.com/notreallyprince/clawd.git" },
   "bugs": { "url": "https://github.com/notreallyprince/clawd/issues" },
@@ -153,6 +153,30 @@
         "category": "Clawd"
       },
       {
+        "command": "clawd.login",
+        "title": "Log In to Claude",
+        "category": "Clawd",
+        "icon": "$(account)"
+      },
+      {
+        "command": "clawd.switchAccount",
+        "title": "Switch Claude Account",
+        "category": "Clawd",
+        "icon": "$(account)"
+      },
+      {
+        "command": "clawd.toggleHideChat",
+        "title": "Hide or Show Chat Tab",
+        "category": "Clawd",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "clawd.toggleRemoteControl",
+        "title": "Toggle Remote Control for This Chat",
+        "category": "Clawd",
+        "icon": "$(broadcast)"
+      },
+      {
         "command": "clawd.diffHead",
         "title": "Compare with Last Commit",
         "category": "Clawd",
@@ -278,6 +302,16 @@
           "command": "clawd.diffHead",
           "when": "view == clawd.chat",
           "group": "clawd@3"
+        },
+        {
+          "command": "clawd.switchAccount",
+          "when": "view == clawd.chat",
+          "group": "clawd@4"
+        },
+        {
+          "command": "clawd.toggleRemoteControl",
+          "when": "view == clawd.chat",
+          "group": "clawd@5"
         }
       ],
       "view/item/context": [
@@ -384,6 +418,11 @@
         "command": "clawd.chat.focus",
         "key": "ctrl+shift+alt+i",
         "mac": "cmd+shift+alt+i"
+      },
+      {
+        "command": "clawd.toggleHideChat",
+        "key": "ctrl+shift+alt+h",
+        "mac": "cmd+shift+alt+h"
       },
       {
         "command": "clawd.addSelection",

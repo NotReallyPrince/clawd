@@ -216,6 +216,9 @@ details[open] > summary .chev { transform: rotate(90deg); }
 .turn:hover .msg-actions { opacity: 1; }
 .error-box { display: flex; gap: 8px; padding: 8px 10px; border: 1px solid var(--vscode-inputValidation-errorBorder, var(--del)); border-radius: var(--radius); background: var(--vscode-inputValidation-errorBackground, transparent); white-space: pre-wrap; word-break: break-word; }
 .error-box > .codicon { color: var(--del); margin-top: 2px; }
+.error-actions { display: flex; align-items: center; gap: 10px; margin-top: 8px; white-space: normal; }
+.error-actions .codicon { vertical-align: -2px; }
+.error-box.fixed { border-color: var(--border); background: transparent; }
 
 /* approval cards */
 .permission { border: 1px solid var(--focus); border-radius: var(--radius); padding: 10px 12px; margin: 6px 0; background: var(--surface); display: flex; flex-direction: column; gap: 8px; }
@@ -329,8 +332,12 @@ body.busy .edit-btn { display: none; }
 /* plan usage card */
 .usage-card { position: fixed; right: 10px; bottom: 10px; z-index: 80; width: min(330px, calc(100vw - 20px)); padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; border-radius: 10px; border: 1px solid var(--vscode-editorHoverWidget-border, var(--border)); background: var(--vscode-editorHoverWidget-background, var(--surface)); box-shadow: 0 12px 32px rgba(0,0,0,.4); animation: fadein .14s ease-out; }
 .usage-head { display: flex; align-items: center; gap: 8px; }
+.account-tag { max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 5px; border-radius: 8px; font-size: 0.85em; background: color-mix(in srgb, var(--vscode-textLink-foreground) 18%, transparent); color: var(--vscode-textLink-foreground); }
+.usage-card .account-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 4px 6px; border: 1px solid var(--vscode-widget-border, transparent); border-radius: var(--radius, 4px); background: none; color: var(--vscode-foreground); font: inherit; font-size: 0.9em; text-align: left; cursor: pointer; }
+.usage-card .account-row:hover { background: var(--vscode-toolbar-hoverBackground); }
+.usage-card .account-row .codicon { flex: none; color: var(--vscode-descriptionForeground); }
 .head-logo { font-size: 18px; color: var(--vscode-textLink-foreground); }
-.usage-head .plan { font-size: 0.82em; padding: 1px 7px; border-radius: 10px; background: color-mix(in srgb, var(--vscode-textLink-foreground) 18%, transparent); color: var(--vscode-textLink-foreground); font-weight: 600; }
+.usage-head .plan { white-space: nowrap; font-size: 0.82em; padding: 1px 7px; border-radius: 10px; background: color-mix(in srgb, var(--vscode-textLink-foreground) 18%, transparent); color: var(--vscode-textLink-foreground); font-weight: 600; }
 .usage-row { display: flex; flex-direction: column; gap: 4px; padding-top: 10px; border-top: 1px solid var(--border); }
 .usage-sk { gap: 9px; padding-bottom: 2px; }
 .usage-sk .sk-line:nth-child(1) { width: 55%; }
@@ -405,6 +412,16 @@ body.vscode-light .tk-t, body.vscode-high-contrast-light .tk-t { color: #800000;
 
 /* queued follow-ups, above the input */
 .queue { display: flex; flex-direction: column; gap: 2px; }
+.remote-bar { display: flex; align-items: center; gap: 6px; padding: 3px 4px 3px 8px; border: 1px solid var(--border); border-radius: var(--radius); font-size: 0.92em; }
+.remote-bar .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--vscode-descriptionForeground); }
+.remote-bar.connected { border-color: color-mix(in srgb, var(--vscode-testing-iconPassed, #3fb950) 55%, transparent); }
+.remote-bar.connected .dot { background: var(--vscode-testing-iconPassed, #3fb950); }
+.remote-bar.connecting .dot { background: var(--vscode-editorWarning-foreground, #cca700); animation: pulse 1.2s ease-in-out infinite; }
+.remote-bar.error { border-color: var(--vscode-inputValidation-errorBorder, #be1100); }
+.remote-bar.error .dot { background: var(--vscode-errorForeground, #f14c4c); }
+.remote-bar .link-btn { flex: none; }
+.remote-on { color: var(--vscode-testing-iconPassed, #3fb950); }
+@media (prefers-reduced-motion: reduce) { .remote-bar.connecting .dot { animation: none; } }
 .queued { display: flex; align-items: center; gap: 6px; padding: 3px 4px 3px 8px; border: 1px dashed var(--border); border-radius: var(--radius); font-size: 0.92em; }
 .queued .grow { min-width: 0; }
 

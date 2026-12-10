@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.0.5
+
+- **Remote Control per chat:** a **Remote Control** switch in the model menu (also **Clawd: Toggle Remote Control for
+  This Chat** and the tab's **…** menu) connects that chat to claude.ai/code and the Claude app, through Claude Code's
+  own Remote Control. A bar above the input shows the status, with **Open**, **Copy link** and **Turn off**. The chat
+  keeps its process (and so its remote session) while you work in other chats, and reconnects after a restart or
+  when you reopen it.
+- **A Claude account per chat:** add other Claude subscription accounts and pick one for each chat, so an office
+  chat and a personal chat can run side by side (**Account** in the model menu, **Clawd: Switch Claude Account**, or
+  the account name on the usage card). **Add account…** offers a **Full login** (`claude auth login` in the account's own
+  Claude Code folder, which links chats and settings to `~/.claude`; Remote Control and the usage page work) or a
+  **Token** (`claude setup-token`, chatting only, kept in VS Code's secret storage). A chat keeps its account when reopened, and new chats start on the last one picked.
+  Chat history stays shared. Plan usage, the plan label and the Log in button follow the chat's account.
+- **Fix: each chat listed once everywhere.** Retry, Restore, Edit and compaction save a chat into a new file, and the
+  old copies stayed in Claude Code's session folder, so VS Code's Copilot Sessions view (and `claude --resume` for
+  unused background-compaction copies) listed one chat many times. Old copies now move to a `.clawd-history`
+  subfolder that no list reads; Clawd still finds them for Redo and for the messages before a compaction. History
+  search also lists each chat once instead of every copy that matched.
+- **Log in from the chat:** when Claude Code's login has expired or is missing, the error card shows a **Log in**
+  button. It runs Claude Code's own sign-in (`claude auth login`) in a terminal, and once you're signed in the card
+  says so and offers **Retry**. Also in the Command Palette as **Clawd: Log In to Claude**.
+- **Hide a chat tab:** **Ctrl+Shift+Alt+H** (or a middle-click on a tab) hides that chat's tab as if it were closed,
+  while it keeps running; the shortcut brings hidden tabs back.
+- **Fix: "No conversation found".** A chat moved to `.clawd-history` comes back before Clawd resumes it, and saved
+  tabs are never moved there.
+- **Fix: Open in Editor showed a blank chat** for a chat continued from another folder; the tab now keeps its folder,
+  also after a reload.
+- **Fix: usage for added accounts** now loads on switching (a 1-token request reads its limits), and the status bar
+  click opens one usage card, not one per tab. The usage card's header no longer wraps.
+
 ## 1.0.4
 
 - **Fix: Continue in Clawd opens that terminal's chat.** Right-clicking a terminal tab now finds the Claude running

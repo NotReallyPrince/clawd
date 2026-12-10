@@ -103,6 +103,11 @@ assert.strictEqual(ext.diffRows("Write", { content: "x\n".repeat(500) }, 400).at
   fs.writeFileSync(fork, jsonl([boundary, summary, say("u3", "s", "user", "third"), say("a3", "u3", "assistant", "three")]));
   const items = ext.replay(fork, (f) => f).filter((x) => x.type === "user" || x.type === "notice").map((x) => x.type === "user" ? x.text : "notice");
   assert.deepStrictEqual(items, ["first", "second", "notice", "third"], "history before the compaction comes back");
+  // ...also after the older copy moved out of the history list
+  fs.mkdirSync(path.join(dir, ".clawd-history"));
+  fs.renameSync(older, path.join(dir, ".clawd-history", "old.jsonl"));
+  const again = ext.replay(fork, (f) => f).filter((x) => x.type === "user").map((x) => x.text);
+  assert.deepStrictEqual(again, ["first", "second", "third"], "history found in .clawd-history");
   fs.rmSync(dir, { recursive: true });
 }
 // Claude's task tools become the Todos panel's checklist, with no step cards of their own
@@ -156,11 +161,110 @@ assert.strictEqual(ext.riskyEdit(path.join(cwd, ".gitignore"), true), false); //
   if (old == null) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = old;
   fs.rmSync(cfg, { recursive: true });
 }
+// login errors get a Log in button; other errors don't
+for (const t of ["Failed to authenticate: OAuth session expired and could not be refreshed", "Invalid API key · Please run /login", "API Error: 401 {\"type\":\"authentication_error\"}"])
+  assert.strictEqual(ext.errorMsg(t).auth, true, t);
+for (const t of ["API Error: 529 Overloaded", "No conversation found with session ID: x", "Login page returned 500 while testing"])
+  assert.strictEqual(ext.errorMsg(t).auth, undefined, t);
 console.log("pure checks ok");
 
 // ---------- live checks ----------
 const ctx = { subscriptions: { push() {} }, extensionUri: "", globalStorageUri: { fsPath: path.join(cwd, ".storage") }, globalState: { get: (k, d) => (state.has(k) ? state.get(k) : d), update: (k, v) => state.set(k, v) } };
+const secrets = new Map();
+ctx.secrets = { get: async (k) => secrets.get(k), store: async (k, v) => secrets.set(k, v), delete: async (k) => secrets.delete(k) };
 ext.activate(ctx);
+
+// accounts, per chat: only an added account puts its token in the CLI's env; a reopened chat keeps its account;
+// removing an account moves its chats to the default login
+const accountsChecked = (async () => {
+  const savedFetch = global.fetch;
+  global.fetch = async () => { throw new Error("offline"); }; // the usage probe a switch starts
+  assert.strictEqual(ext.withAccount({ A: 1 }).CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  secrets.set("clawd.account.a1", "sk-ant-oat-office");
+  secrets.set("clawd.account.a2", "sk-ant-oat-personal");
+  state.set("accounts", [{ id: "a1", label: "office@example.com", plan: "team" }, { id: "a2", label: "me@example.com", plan: "pro" }]);
+  await provider.loadAccounts();
+  const office = provider.createChat(), personal = provider.createChat();
+  provider.useAccount("a1", office);
+  provider.useAccount("a2", personal);
+  const tok = (c) => ext.withAccount({ A: 1 }, c.account).CLAUDE_CODE_OAUTH_TOKEN;
+  assert.strictEqual(tok(office), "sk-ant-oat-office");
+  assert.strictEqual(tok(personal), "sk-ant-oat-personal");
+  assert.strictEqual(tok(provider.active), undefined, "other chats keep their account");
+  assert.strictEqual(state.get("account"), "a2", "new chats start on the last pick");
+  assert.strictEqual(provider.usageMsg(office).account, "office@example.com");
+  assert.strictEqual(provider.usageMsg(personal).plan, "pro");
+  office.sessionId = "acct-test"; office.savePrefs();
+  const reopened = provider.createChat(); reopened.sessionId = "acct-test";
+  assert.strictEqual(reopened.account, "a1", "a reopened chat keeps its account");
+  await provider.removeAccount("a1");
+  assert.strictEqual(tok(office), undefined, "removed: back to the default login");
+  assert.strictEqual(tok(personal), "sk-ant-oat-personal");
+  await provider.removeAccount("a2");
+  assert.strictEqual(state.get("account"), "");
+  assert.strictEqual(secrets.size, 0);
+  assert.deepStrictEqual(state.get("accounts"), []);
+  for (const c of [office, personal, reopened]) provider.chats.delete(c.key);
+  // a full-login account: its own config folder (own login, the rest linked to ~/.claude), passed as CLAUDE_CONFIG_DIR
+  {
+    const dir = provider.accountDir("full1");
+    state.set("accounts", [{ id: "full1", label: "full@example.com", plan: "max", kind: "login" }]);
+    ext.linkConfig(dir);
+    await provider.loadAccounts();
+    const c = provider.createChat();
+    provider.useAccount("full1", c);
+    assert.strictEqual(ext.withAccount({}, c.account).CLAUDE_CONFIG_DIR, dir);
+    assert.strictEqual(ext.withAccount({}, c.account).CLAUDE_CODE_OAUTH_TOKEN, undefined);
+    const home = path.join(require("os").homedir(), ".claude");
+    if (fs.existsSync(path.join(home, "projects"))) assert.ok(fs.lstatSync(path.join(dir, "projects")).isSymbolicLink(), "chats stay in ~/.claude");
+    assert.ok(!fs.lstatSync(path.join(dir, ".claude.json")).isSymbolicLink(), "its own account file");
+    assert.ok(!fs.existsSync(path.join(dir, ".credentials.json")), "its own login, not linked");
+    await provider.removeAccount("full1");
+    assert.ok(!fs.existsSync(dir), "removed with the account");
+    if (fs.existsSync(path.join(home, "projects"))) assert.ok(fs.existsSync(path.join(home, "projects")), "what the links pointed to stays");
+    provider.chats.delete(c.key);
+  }
+  global.fetch = savedFetch;
+  console.log("accounts ok");
+  // Remote Control: on asks the chat's CLI and shows its link; a switch away keeps that CLI; a bridge failure shows an
+  // error; off asks the CLI to stop; a failed start turns the switch back off
+  {
+    const sent = [], st = posts.length;
+    const fake = (reply) => ({ kill() { this.killed = true; }, write() {}, request: async (r) => { sent.push(r); return reply(r); } });
+    const rc = provider.createChat();
+    rc.claude = fake(() => ({ subtype: "success", response: { session_url: "https://claude.ai/code/session_x" } }));
+    await rc.setRemote(true);
+    assert.deepStrictEqual(sent[0], { subtype: "remote_control", enabled: true, name: "Clawd chat" });
+    assert.deepStrictEqual(rc.remote, { status: "connected", url: "https://claude.ai/code/session_x" });
+    assert.ok(posts.slice(st).some((m) => m.type === "remote" && m.chat === rc.key && m.status === "connected"));
+    const keep = rc.claude, other = provider.createChat(), back = provider.active;
+    provider.switchTo(rc, false); provider.switchTo(back, false);
+    assert.strictEqual(rc.claude, keep, "switching away keeps a Remote Control chat's CLI");
+    rc.system({ subtype: "bridge_state", state: "failed" });
+    assert.strictEqual(rc.remote.status, "error");
+    rc.setRemote(false);
+    assert.deepStrictEqual(sent.pop(), { subtype: "remote_control", enabled: false });
+    assert.strictEqual(rc.remote, null);
+    rc.claude = fake(() => ({ subtype: "error", error: "Remote Control is not enabled for this account" }));
+    await rc.setRemote(true);
+    assert.strictEqual(rc.remote.status, "error");
+    assert.strictEqual(rc.prefs().remote, false, "a failed start doesn't stay on");
+    rc.claude = null;
+    for (const c of [rc, other]) provider.chats.delete(c.key);
+    console.log("remote control ok");
+  }
+  // a chat whose file was moved to .clawd-history comes back before --resume, so the CLI finds it
+  {
+    const dir = provider.sessionDir(), id = "0000aaaa-0000-4000-8000-00000000restore".slice(0, 36);
+    fs.mkdirSync(path.join(dir, ".clawd-history"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".clawd-history", id + ".jsonl"), "{}\n");
+    ext.restoreCopy(provider.folder, id);
+    assert.ok(fs.existsSync(path.join(dir, id + ".jsonl")), "restored to the top");
+    assert.ok(!fs.existsSync(path.join(dir, ".clawd-history", id + ".jsonl")), "moved, not copied");
+    fs.rmSync(path.join(dir, id + ".jsonl"));
+    console.log("restore archived copy ok");
+  }
+})();
 let onPerm = () => {};
 provider.view = { webview: { postMessage: (m) => { posts.push(m); if (m.type === "permission") setTimeout(() => onPerm(m), 30); } } };
 const waitFor = (pred, start, ms = 180000) => new Promise((res, rej) => {
@@ -177,6 +281,7 @@ const turn = async (text, opts = {}) => {
 const said = (p) => p.filter((m) => m.type === "text").map((m) => m.text).join("").trim();
 
 (async () => {
+  await accountsChecked;
   // a clean editor showing stale text gets the disk version pushed in
   const afile = path.join(cwd, "a.txt");
   let saved = 0;
@@ -295,6 +400,12 @@ const said = (p) => p.filter((m) => m.type === "text").map((m) => m.text).join("
     write(ids[3], line({ uuid: "u4", message: { content: "another chat" } }), 500);
     const listed = provider.sessions(60).map((s) => s.id).filter((id) => ids.includes(id));
     assert.deepStrictEqual(listed, [ids[2], ids[3]], "one entry per chat: " + listed);
+    // the old copies leave the folder (so Copilot's Sessions view and claude --resume list the chat once), kept aside
+    for (const id of [ids[0], ids[1]]) {
+      assert(!fs.existsSync(path.join(dir, id + ".jsonl")), "old copy moved out: " + id);
+      assert(fs.existsSync(path.join(dir, ".clawd-history", id + ".jsonl")), "old copy kept in .clawd-history: " + id);
+    }
+    assert(fs.existsSync(path.join(dir, ids[2] + ".jsonl")) && fs.existsSync(path.join(dir, ids[3] + ".jsonl")), "current chats stay");
     // the same chat carried on in the terminal and in Clawd: the older file was still written after the newer one began
     const now = Date.now() / 1000, br = ["e", "f"].map((x) => `${x.repeat(8)}-2222-3333-4444-555555555555`);
     write(br[0], line({ uuid: "u5", message: { content: "branch me" } }) + line({ uuid: "u6", message: { content: "from the terminal" } }), now + 100);
@@ -308,7 +419,8 @@ const said = (p) => p.filter((m) => m.type === "text").map((m) => m.text).join("
     await provider.continueFromTerminal();
     provider.openSession = realOpen;
     assert.strictEqual(opened, br[0]);
-    for (const id of [...ids, ...br]) fs.rmSync(path.join(dir, id + ".jsonl"));
+    for (const id of [ids[2], ids[3], ...br]) fs.rmSync(path.join(dir, id + ".jsonl"));
+    fs.rmSync(path.join(dir, ".clawd-history"), { recursive: true });
     console.log("history dedupe ok");
   }
 
@@ -585,7 +697,7 @@ const said = (p) => p.filter((m) => m.type === "text").map((m) => m.text).join("
   provider.handle({ type: "rate_limit_event", rate_limit_info: { status: "allowed", unifiedWindows: { five_hour: { utilization: 0.86, resetsAt: now + 3600 }, seven_day: { utilization: 0.3, resetsAt: now + 86400 } } } });
   assert.strictEqual(statusItem.text, "$(clawd-logo) 86%");
   assert(statusItem.backgroundColor, "warning color at 80%+");
-  assert.strictEqual(state.get("usage").session.used, 0.86, "persisted for the next start");
+  assert.strictEqual(state.get("usages")[""].session.used, 0.86, "persisted for the next start");
   const usagePost = posts.filter((m) => m.type === "usage").pop();
   assert.strictEqual(usagePost.usage.weekly.used, 0.3);
   console.log("usage status bar ok");

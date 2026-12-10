@@ -68,6 +68,39 @@ const EXCLUDE = "**/{node_modules,.git,dist,build,out,.next,.venv,__pycache__,co
 const RUN_DIRS = ["/.git/", "/.claude/", "/.vscode/", "/.husky/", "/.devcontainer/", "/.github/workflows/"];
 const RUN_FILES = new Set([".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", "config.fish"]);
 let storageDir = null; // the extension's global storage folder, set on activation
+// The Claude account a chat's CLI runs as (each chat picks its own). "" is Claude Code's own saved login; an added account
+// passes its `claude setup-token` token, which the CLI prefers to the saved login. ~/.claude, and so every chat, is shared.
+// A full-login account instead gets its own config folder (CLAUDE_CONFIG_DIR, see linkConfig).
+const accountEnv = new Map(); // added account id → what its CLI gets; loaded up front (spawning a CLI can't wait)
+const withAccount = (env, id = "") => {
+  const add = accountEnv.get(id);
+  if (add?.CLAUDE_CONFIG_DIR) linkConfig(add.CLAUDE_CONFIG_DIR); // what Claude Code added to ~/.claude since
+  return add ? { ...env, ...add } : env;
+};
+
+// A full-login account's config folder: its own login (and what belongs to it), everything else linked to ~/.claude,
+// so chats, history, settings and skills stay shared while each account signs in and refreshes on its own.
+// ponytail: a CLI that rewrites a linked file by rename (settings.json) gives that account its own copy from then on.
+const OWN_CONFIG = /^(\.credentials\.json|\.claude\.json|policy-limits.*|remote-settings.*|mcp-needs-auth-cache\.json)$/;
+function linkConfig(dir) {
+  const home = path.join(os.homedir(), ".claude");
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const f of fs.readdirSync(home)) {
+      if (OWN_CONFIG.test(f)) continue;
+      const to = path.join(dir, f);
+      try { fs.lstatSync(to); } catch { try { fs.symlinkSync(path.join(home, f), to); } catch {} }
+    }
+    // MCP servers and folder trust carry over; the account (oauthAccount) is the one that signs in here
+    const cfg = path.join(dir, ".claude.json");
+    if (!fs.existsSync(cfg)) {
+      let j = {};
+      try { j = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".claude.json"), "utf8")); } catch {}
+      delete j.oauthAccount;
+      fs.writeFileSync(cfg, JSON.stringify(j, null, 2), { mode: 0o600 });
+    }
+  } catch {}
+}
 const fwd = (p) => path.resolve(p).replace(/\\/g, "/");
 function riskyEdit(file, inFolder) {
   const p = fwd(file);
@@ -87,6 +120,16 @@ function claudeBin() {
   return [path.join(home, ".local", "bin", exe), path.join(home, ".claude", "local", exe)].find((p) => fs.existsSync(p)) || bin;
 }
 
+// Errors that a fresh login fixes (expired or missing login, revoked key): the error card offers Log in.
+const AUTH_ERROR = /failed to authenticate|oauth (session|token)|not logged in|please run \/login|\/login to|invalid api key|authentication_error|\b401\b|unauthori[sz]ed/i;
+const errorMsg = (text) => ({ type: "error", text, auth: AUTH_ERROR.test(text) || undefined });
+
+// `claude auth status`: { loggedIn, loginExpiresAt, email, … }, or null if the CLI couldn't say. `env`: another account's.
+function authStatus(env = process.env) {
+  return new Promise((resolve) => require("child_process").execFile(claudeBin(), ["auth", "status", "--json"], { timeout: 15000, env },
+    (err, out) => { try { resolve(JSON.parse(out)); } catch { resolve(null); } }));
+}
+
 // When the CLI compacts on its own. By default it waits until the model's window is nearly full (~967k of 1M), far past
 // where long chats get slow and costly; CLAUDE_CODE_AUTO_COMPACT_WINDOW makes it compact at that size minus a summary buffer.
 function autoCompactAt() {
@@ -95,7 +138,7 @@ function autoCompactAt() {
 
 // One long-lived Claude Code CLI process speaking stream-json, resumable by session id.
 class Claude {
-  constructor({ cwd, model, effort, ultracode, resume, resumeAt, agent, dirs = [], hidden, onMessage, onExit }) {
+  constructor({ cwd, model, effort, ultracode, resume, resumeAt, agent, dirs = [], hidden, account = "", onMessage, onExit }) {
     const cfg = vscode.workspace.getConfiguration("clawd");
     const args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", "default"];
@@ -108,7 +151,7 @@ class Claude {
     if (agent?.disallowed?.length) args.push("--disallowedTools", agent.disallowed.join(","));
     this.agentKey = agent?.key || "";
     if (effort) args.push("--effort", effort);
-    if (resume) args.push("--resume", resume);
+    if (resume) { restoreCopy(cwd, resume); args.push("--resume", resume); }
     if (resume && resumeAt) args.push("--resume-session-at", resumeAt, "--fork-session"); // rewind: continue from that reply in a new branch
     const browser = cfg.get("browser");
     this.browser = browser || "off";
@@ -122,8 +165,9 @@ class Claude {
     }
     const compactAt = autoCompactAt();
     // next-message guesses (without it they stop once plan usage passes 75%), and the task tools behind the Todos panel
-    const env = { ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "1", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1",
-      CLAUDE_CODE_ENTRYPOINT: hidden ? "sdk-cli" : "clawd" }; // -p's default "sdk-cli" is hidden by the CLI's /resume and the Claude Code extension
+    const env = withAccount({ ...process.env, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "1", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1",
+      CLAUDE_CODE_ENTRYPOINT: hidden ? "sdk-cli" : "clawd" }, account); // -p's default "sdk-cli" is hidden by the CLI's /resume and the Claude Code extension
+    this.account = account;
     const settings = {};
     if (compactAt === "off") env.DISABLE_AUTO_COMPACT = "1";
     else {
@@ -220,14 +264,16 @@ class Chat {
   get folder() { return this.cwd || this.p.folder; }
   get edits() { return this.p.edits; }
   rel(file) { return this.p.rel(file); }
-  settings() { return { ...this.p.settings(), ...this.prefs() }; }
-  // Model, effort and mode belong to the chat: a new one starts from the last picked, a reopened one gets its own back.
+  settings() { return { ...this.p.settings(), ...this.prefs(), account: this.account, accounts: this.p.accounts().map(({ id, label }) => ({ id, label })) }; }
+  // Model, effort, mode and account belong to the chat: a new one starts from the last picked, a reopened one gets its own back.
   prefs() {
     if (this._prefs) return this._prefs;
     const { model, effort, ultracode, mode } = this.p.settings();
     const saved = this.sessionId && this.p.ws.get("chatPrefs")?.[this.sessionId];
-    return (this._prefs = { model, effort, ultracode, mode, ...saved, ...(saved?.mode === "plan" && { mode: "agent" }) });
+    return (this._prefs = { model, effort, ultracode, mode, account: this.p.state.get("account", ""), remote: false, ...saved, ...(saved?.mode === "plan" && { mode: "agent" }) });
   }
+  // The chat's account, or Claude Code's login once that account is removed (or before its token has loaded).
+  get account() { const id = this.prefs().account || ""; return accountEnv.has(id) ? id : ""; }
   // ponytail: one small entry per chat ever tuned, never pruned; trim it alongside session deletes if it grows.
   savePrefs() {
     if (this.sessionId && this._prefs) this.p.ws.update("chatPrefs", { ...this.p.ws.get("chatPrefs"), [this.sessionId]: this._prefs });
@@ -247,24 +293,65 @@ class Chat {
     }
     const s = this.settings();
     const claude = new Claude({
-      cwd: this.folder, model: s.model, effort: s.effort, ultracode: s.ultracode, resume: this.sessionId, resumeAt: this.resumeAt, agent: this.p.launchAgent(s.mode), dirs: s.dirs || [],
+      cwd: this.folder, model: s.model, effort: s.effort, ultracode: s.ultracode, resume: this.sessionId, resumeAt: this.resumeAt, agent: this.p.launchAgent(s.mode), dirs: s.dirs || [], account: this.account,
       onMessage: (m) => this.claude === claude && this.handle(m), // lines a killed process still had buffered are dropped
       onExit: (err) => {
         if (this.claude !== claude) return;
         this.claude = null;
         this.dropPending();
-        if (err) this.post({ type: "error", text: err });
+        if (err) this.post(errorMsg(err));
         if (this.busy) this.finish();
         this.setTasks([]);
+        if (this.remote) { this.remote = null; this.postRemote(); }
       },
     });
     claude.model = s.model;
     claude.memory = this.p.memoryStamp;
     this.claude = claude;
     claude.request({ subtype: "initialize", promptSuggestions: true, hooks: { PreToolUse: [{ matcher: "Bash", hookCallbackIds: [PRE_BASH] }],
-      PostToolUse: [{ matcher: "Edit|MultiEdit|Write|NotebookEdit", hookCallbackIds: [POST_EDIT] }] } }).then((r) => { this.p.onInit(r); this.refreshThreshold(); });
+      PostToolUse: [{ matcher: "Edit|MultiEdit|Write|NotebookEdit", hookCallbackIds: [POST_EDIT] }] } }).then((r) => { this.p.onInit(r, this); this.refreshThreshold(); });
     this.syncSettings();
+    if (s.remote) this.connectRemote(); // the bridge lives in the process: back on after any restart
     return claude;
+  }
+
+  // ---- Remote Control: this chat's CLI joins claude.ai/code and the Claude app (the CLI's own bridge) ----
+
+  setRemote(on) {
+    this.prefs().remote = !!on;
+    this.savePrefs();
+    if (on) return this.connectRemote();
+    this.claude?.request({ subtype: "remote_control", enabled: false });
+    this.remote = null;
+    this.postRemote();
+  }
+
+  async connectRemote() {
+    const claude = this.ensure();
+    if (!claude) return;
+    this.remote = { status: "connecting" };
+    this.postRemote();
+    const r = await Promise.race([claude.request({ subtype: "remote_control", enabled: true, name: this.title || "Clawd chat" }),
+      new Promise((res) => setTimeout(() => res({ subtype: "error", error: "Remote Control didn't answer within 30 seconds." }), 30000))]);
+    if (this.claude !== claude || !this.prefs().remote) return; // restarted or turned off meanwhile
+    if (r.subtype === "success" && r.response?.session_url) this.remote = { status: "connected", url: r.response.session_url };
+    else {
+      // the CLI's text, first line only (it can trail "undefinedundefined"). A setup-token account can only send
+      // messages: Remote Control needs a full claude.ai login, so say that instead of the CLI's "run /login".
+      const said = String(r.error || "").split("\n")[0].replace(/(undefined)+$/, "").trim();
+      const error = this.account && !this.p.isLogin(this.account) && /login|auth|401|403|rejected|scope/i.test(said)
+        ? `Remote Control needs a full login, and ${this.p.labelOf(this.account) || "this account"} was added with a token, which can only send messages. Add it again with Add account… → Full login.`
+        : said || "Remote Control didn't start.";
+      this.remote = { status: "error", error };
+      this.prefs().remote = false; // not on: a reload shouldn't keep trying
+      this.savePrefs();
+    }
+    this.postRemote();
+  }
+
+  postRemote() {
+    const on = this.prefs().remote;
+    this.post({ type: "remote", ...(this.remote || { status: on ? "paused" : "off" }) });
   }
 
   // The running process follows the chat's model picks. (Modes are launch flags,
@@ -278,6 +365,7 @@ class Chat {
   restart() {
     this.claude?.kill();
     this.claude = null;
+    if (this.remote) { this.remote = null; this.postRemote(); } // the session ends with the process; ensure() reconnects
     if (this.tasks.length) this.setTasks([]); // they die with the process
     this.dropPending();
   }
@@ -355,7 +443,7 @@ class Chat {
     const s = this.settings(), cfg = vscode.workspace.getConfiguration("clawd");
     if (this.claude && ((this.claude.effort || "") !== s.effort || this.claude.ultracode !== !!s.ultracode || this.claude.compactAt !== autoCompactAt()
       || this.claude.agentKey !== this.p.launchAgent(s.mode).key || this.claude.dirsKey !== (s.dirs || []).join("\n")
-      || this.claude.fallback !== (cfg.get("fallbackModel") || "") || this.claude.browser !== (cfg.get("browser") || "off") ||this.claude.memory !== this.p.memoryStamp)) this.restart(); // launch flags, and CLAUDE.md is read at launch
+      || this.claude.fallback !== (cfg.get("fallbackModel") || "") || this.claude.browser !== (cfg.get("browser") || "off") || this.claude.account !== this.account || this.claude.memory !== this.p.memoryStamp)) this.restart(); // launch flags, and CLAUDE.md is read at launch
     const claude = this.ensure();
     this.syncSettings();
     this.started = Date.now();
@@ -389,10 +477,10 @@ class Chat {
       bg.kill();
       if (this.bg !== bg) return;
       this.bg = null;
-      if (meta && id) this.adopt(id, meta, from, at);
+      if (!(meta && id && this.adopt(id, meta, from, at)) && id) archiveCopy(this.sessionDir(), id); // the chat moved on: an unused copy
       bg.resolve();
     };
-    bg = this.bg = new Claude({ cwd: this.folder, model: s.model, effort: s.effort, resume: from, resumeAt: at, hidden: true, onExit: end,
+    bg = this.bg = new Claude({ cwd: this.folder, model: s.model, effort: s.effort, resume: from, resumeAt: at, hidden: true, account: this.account, onExit: end,
       onMessage: (x) => {
         if (x.type === "system" && x.subtype === "init") id = x.session_id;
         if (x.type === "system" && x.subtype === "compact_boundary") meta = x.compact_metadata || {};
@@ -404,7 +492,7 @@ class Chat {
 
   // Continue in the compacted fork, unless the chat moved on since it was made.
   adopt(id, meta, from, at) {
-    if (this.sessionId !== from || this.lastUuid !== at || this.resumeAt || this.tasks.length || this.pending.size || (this.busy && !this.holding)) return;
+    if (this.sessionId !== from || this.lastUuid !== at || this.resumeAt || this.tasks.length || this.pending.size || (this.busy && !this.holding)) return false;
     this.restart();
     this.sessionId = id;
     setEntrypoint(path.join(this.sessionDir(), id + ".jsonl"), "clawd");
@@ -413,6 +501,7 @@ class Chat {
     this.setContext(meta.post_tokens || 0, this.model);
     this.p.chatChanged(this);
     this.ensure();
+    return true;
   }
 
   // ---- CLI messages ----
@@ -426,6 +515,11 @@ class Chat {
       if (moved) this.p.chatChanged(this); // a branch has a new id: a reload must reopen it, not the old one
     }
     const parent = m.parent_tool_use_id || null; // set on a sub-agent's own messages
+    // a prompt typed on claude.ai or in the Claude app (Remote Control): Clawd doesn't echo its own, so this one isn't
+    if (m.type === "user" && !parent && this.prefs().remote && !m.isSynthetic && !m.isMeta) {
+      const c = m.message?.content, text = typeof c === "string" ? c : Array.isArray(c) ? c.filter((b) => b.type === "text").map((b) => b.text).join("\n") : "";
+      if (text.trim() && !text.startsWith("<")) { this.post({ type: "user", text }); if (!this.busy) this.beginAuto(); }
+    }
     if (!this.busy && !parent && (m.type === "stream_event" || m.type === "assistant")) this.beginAuto();
     if (m.type === "stream_event" && !parent) {
       const e = m.event;
@@ -444,10 +538,10 @@ class Chat {
     } else if (m.type === "prompt_suggestion" && m.suggestion) {
       this.post({ type: "suggestion", text: m.suggestion });
     } else if (m.type === "rate_limit_event" && m.rate_limit_info) {
-      this.p.setUsage(m.rate_limit_info);
+      this.p.setUsage(m.rate_limit_info, this.account);
     } else if (m.type === "result") {
-      if (m.is_error && m.subtype !== "error_during_execution") this.post({ type: "error", text: m.result || "Claude Code reported an error." });
-      else if (m.is_error && !m.num_turns && this.claude?.stderr.trim()) this.post({ type: "error", text: this.claude.stderr.trim().split("\n").pop() }); // failed before starting, e.g. a bad --resume
+      if (m.is_error && m.subtype !== "error_during_execution") this.post(errorMsg(m.result || "Claude Code reported an error."));
+      else if (m.is_error && !m.num_turns && this.claude?.stderr.trim()) this.post(errorMsg(this.claude.stderr.trim().split("\n").pop())); // failed before starting, e.g. a bad --resume
       for (const [model, u] of Object.entries(m.modelUsage || {})) if (u.contextWindow) this.p.rememberWindow(model, u.contextWindow);
       this.setContext(this.context.used, this.model);
       this.refreshThreshold(); // the model may have changed
@@ -462,6 +556,12 @@ class Chat {
 
   // Background tasks: the CLI reports the running set, progress, and a notification when each one ends.
   system(m) {
+    if (m.subtype === "bridge_state" && this.remote?.url) { // Remote Control's connection, after it started
+      if (m.state === "failed" || m.state === "policy_disabled")
+        this.remote = { status: "error", error: m.state === "policy_disabled" ? "Your organization doesn't allow Remote Control." : "Remote Control lost its connection.", url: this.remote.url };
+      else if (m.state === "connected") this.remote.status = "connected";
+      this.postRemote();
+    }
     if (m.subtype === "status" && m.status === "compacting") this.post({ type: "status", text: "Compacting conversation…" });
     if (m.subtype === "compact_boundary") {
       const meta = m.compact_metadata || {};
@@ -623,11 +723,11 @@ class Chat {
     const id = Math.random().toString(36).slice(2), s = this.settings();
     this.post({ type: "btw", id, text });
     const args = ["-p", "--no-session-persistence", "--tools", "", "--output-format", "text"];
-    if (this.sessionId) args.push("--resume", this.sessionId, "--fork-session");
+    if (this.sessionId) { restoreCopy(this.folder, this.sessionId); args.push("--resume", this.sessionId, "--fork-session"); }
     if (s.model && s.model !== "default") args.push("--model", s.model);
     args.push(`Side question (answer briefly from what you already know, then stop; don't continue the task): ${text}`);
     let out = "", errText = "";
-    const p = spawn(claudeBin(), args, { cwd: this.folder || os.homedir(), env: process.env });
+    const p = spawn(claudeBin(), args, { cwd: this.folder || os.homedir(), env: withAccount(process.env, this.account) });
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (errText += d));
     p.on("error", (e) => (errText = e.message));
@@ -976,8 +1076,9 @@ class ChatProvider {
     this.state = context.globalState;
     this.view = null;
     this.lastFile = null;
-    this.usage = this.state.get("usage", null); // last plan-limit reading from the CLI, kept across restarts
-    this.plan = this.state.get("plan", "");
+    // last plan-limit reading per account ("" = Claude Code's login), kept across restarts
+    this.usages = this.state.get("usages") || { "": this.state.get("usage", null) };
+    this.fetchingUsage = new Set(); // account ids with a usage request out
     // Each chat lists only the files it changed. A file that's been kept or undone leaves every chat's list.
     this.edits = new EditTracker((files) => {
       for (const c of this.chats.values()) {
@@ -1280,9 +1381,10 @@ class ChatProvider {
   }
 
   // A chat in a new editor tab: empty, or showing a past session. `panel` is one VS Code restored after a reload.
-  openTab(sessionId = null, panel = null) {
+  openTab(sessionId = null, panel = null, cwd = null) {
     const c = this.createChat();
     c.sessionId = sessionId;
+    c.cwd = cwd || null;
     this.attach(c, panel);
     return c;
   }
@@ -1301,7 +1403,8 @@ class ChatProvider {
     c.panel = panel;
     panel.webview.html = html(panel.webview, root, c.key, true);
     panel.webview.onDidReceiveMessage((m) => this.onWebview({ ...m, chat: c.key }, c));
-    panel.onDidDispose(() => { c.panel = null; c.shutdown(); this.chats.delete(c.key); this.saveTabs(); });
+    panel.onDidDispose(() => { c.panel = null; c.shutdown(); this.chats.delete(c.key); this.saveTabs(); this.updateUsage(); });
+    panel.onDidChangeViewState?.(() => this.updateUsage()); // the status bar shows the focused chat's account
   }
 
   // The chat you're looking at: the focused editor tab's, otherwise the sidebar's. Title-bar commands act on it.
@@ -1312,14 +1415,15 @@ class ChatProvider {
   // An editor-tab chat's webview loaded: settings, then the conversation from its transcript.
   panelReady(c) {
     c.panel.webview.postMessage({ type: "settings", ...c.settings() });
-    c.panel.webview.postMessage({ type: "usage", usage: this.usage, plan: this.plan, poll: !!vscode.workspace.getConfiguration("clawd").get("pollUsage") });
+    c.panel.webview.postMessage(this.usageMsg(c));
     if (this.info) c.panel.webview.postMessage({ type: "init", ...this.info });
     c.panel.webview.postMessage({ type: "chats", chats: [{ key: c.key, title: c.title }], active: c.key });
     if (this.folder) c.panel.webview.postMessage(this.sessionsMsg());
     this.postActiveFile();
     this.edits.refresh();
-    if (c.sessionId) c.loadSession(c.sessionId);
+    if (c.sessionId) c.loadSession(c.sessionId, c.cwd); // a chat from another folder (Continue in Clawd) keeps it
     if (c.queue.length) c.post({ type: "queue", items: c.queue });
+    if (c.remote) c.postRemote();
     c.ensure();
   }
 
@@ -1354,7 +1458,7 @@ class ChatProvider {
       "then, only if it helps, a blank line and a few short bullets. Describe what changed and why, not file by file. Output only the message, no code fences.";
     await vscode.window.withProgress({ location: vscode.ProgressLocation.SourceControl, title: "Clawd is writing a commit message" }, async () => {
       const out = await new Promise((res) => {
-        const p = spawn(claudeBin(), ["-p", "--model", "haiku", "--output-format", "text", prompt], { cwd: repo.rootUri.fsPath, env: process.env });
+        const p = spawn(claudeBin(), ["-p", "--model", "haiku", "--output-format", "text", prompt], { cwd: repo.rootUri.fsPath, env: withAccount(process.env, this.current().account) });
         let text = "", err = "";
         p.stdout.on("data", (d) => (text += d));
         p.stderr.on("data", (d) => (err += d));
@@ -1383,10 +1487,11 @@ class ChatProvider {
       case "openInEditor": return this.openInEditor(c);
       case "ready":
         this.active.postSettings();
-        this.post({ type: "usage", usage: this.usage, plan: this.plan, poll: !!vscode.workspace.getConfiguration("clawd").get("pollUsage") });
+        this.view?.webview.postMessage(this.usageMsg(this.active));
         if (this.usageRequested) { this.usageRequested = false; this.post({ type: "showUsage" }); }
         if (this.info) this.post({ type: "init", ...this.info });
         this.post({ type: "chats", chats: [...this.chats.values()].filter((x) => !x.panel).map((x) => ({ key: x.key, title: x.title })), active: this.active.key });
+        for (const x of this.chats.values()) if (!x.panel && x.remote) x.postRemote(); // a reloaded webview's Remote Control bars
         this.postActiveFile();
         this.postSessions();
         this.edits.refresh();
@@ -1443,6 +1548,14 @@ class ChatProvider {
       case "editMessage": return c.restore(m.checkpoint, { edit: m.text, retry: m.retry });
       case "redo": return c.redo();
       case "refreshUsage": return this.fetchUsage(true, true);
+      case "login": return this.login(c);
+      case "switchAccount": return this.switchAccount(c);
+      case "addAccount": return this.addAccount(null, c);
+      case "useAccount": return this.useAccount(m.id || "", c);
+      case "setRemote": return c.setRemote(m.on);
+      case "toggleRemote": return c.setRemote(!c.prefs().remote);
+      case "openRemote": return c.remote?.url && vscode.env.openExternal(vscode.Uri.parse(c.remote.url));
+      case "copyRemote": return c.remote?.url && vscode.env.clipboard.writeText(c.remote.url);
       case "openUsagePage": return vscode.env.openExternal(vscode.Uri.parse("https://claude.ai/settings/usage"));
     }
   }
@@ -1482,12 +1595,11 @@ class ChatProvider {
     if (pick) openFile(pick.f, line, end);
   }
 
-  onInit(r) {
+  onInit(r, c = this.active) {
     if (r.subtype !== "success") return;
     const { models = [], commands = [], account } = r.response;
-    if (account?.subscriptionType && account.subscriptionType !== this.plan) {
-      this.plan = account.subscriptionType;
-      this.state.update("plan", this.plan);
+    if (account?.subscriptionType && account.subscriptionType !== this.planOf(c.account)) {
+      this.savePlan(account.subscriptionType, c.account);
       this.updateUsage();
     }
     this.info = { models, commands: commands.map((c) => ({ name: c.name, description: c.description, hint: c.argumentHint })) };
@@ -1505,7 +1617,7 @@ class ChatProvider {
       return cfg.update("browser", value ? this.state.get("browserMode", "window") : "off", vscode.ConfigurationTarget.Global);
     }
     this.state.update(key, value); // also the starting point for new chats
-    if (["model", "effort", "ultracode", "mode"].includes(key)) { c.prefs()[key] = value; c.savePrefs(); }
+    if (["model", "effort", "ultracode", "mode", "account"].includes(key)) { c.prefs()[key] = value; c.savePrefs(); }
     if (key === "model" || key === "mode") c.syncSettings(); // the chat it was changed in (an editor tab's isn't the sidebar's)
   }
 
@@ -1582,10 +1694,11 @@ class ChatProvider {
     this.active = c;
     this.saveTabs();
     // An idle chat in the background doesn't need its process; it resumes on the next message.
-    if (!prev.busy && !prev.tasks.length && !prev.pending.size) prev.restart();
+    if (!prev.busy && !prev.tasks.length && !prev.pending.size && !prev.prefs().remote) prev.restart(); // Remote Control lives in it
     if (tell) this.post({ type: "showChat", chat: c.key });
     c.postSettings();
     if (this.view) this.view.description = c.title || undefined;
+    if (c.account !== prev.account) this.updateUsage(); // the status bar and usage card follow the chat's account
     c.ensure();
   }
 
@@ -1629,6 +1742,196 @@ class ChatProvider {
     return c.loadSession(id);
   }
 
+  // ---- Claude accounts (Switch Claude Account): each chat picks its own ----
+
+  accounts() { return this.state.get("accounts") || []; }
+  labelOf(id) { return (id && this.accounts().find((a) => a.id === id)?.label) || ""; }
+  planOf(id) { return (id ? this.accounts().find((a) => a.id === id)?.plan : this.state.get("defaultPlan") ?? this.state.get("plan")) || ""; }
+  // the chat on screen's: what the status bar and the commands show
+  get plan() { return this.planOf(this.current().account); }
+  get usage() { return this.usages[this.current().account] || null; }
+  set usage(v) { this.usages[this.current().account] = v; this.state.update("usages", this.usages); }
+
+  accountDir(id) { return path.join(storageDir || os.tmpdir(), "accounts", id); }
+  isLogin(id) { return this.accounts().find((a) => a.id === id)?.kind === "login"; }
+
+  // Every added account's way in: a full login's folder, or a setup token from VS Code's secret storage (one that's
+  // gone: its chats use Claude Code's login).
+  async loadAccounts() {
+    accountEnv.clear();
+    for (const a of this.accounts()) {
+      if (a.kind === "login") { if (fs.existsSync(this.accountDir(a.id))) accountEnv.set(a.id, { CLAUDE_CONFIG_DIR: this.accountDir(a.id) }); continue; }
+      const t = await this.context.secrets.get(`clawd.account.${a.id}`);
+      if (t) accountEnv.set(a.id, { CLAUDE_CODE_OAUTH_TOKEN: t });
+    }
+    for (const c of this.chats.values()) c.postSettings();
+    this.updateUsage();
+  }
+
+  // Chat `c` moves to the account from its next message (send's restart check compares the account its CLI started
+  // with); new chats start on it too. Usage and plan follow, as they're the account's.
+  useAccount(id, c = this.current()) {
+    this.setSetting("account", id, c);
+    c.postSettings();
+    this.updateUsage();
+    this.fetchUsage(true, true); // that account's numbers now, not after its first reply
+  }
+
+  async switchAccount(c = this.current()) {
+    const remove = { iconPath: new vscode.ThemeIcon("trash"), tooltip: "Remove this account from Clawd" };
+    const mark = (id) => (c.account === id ? "$(check) " : "");
+    const items = () => [
+      { id: "", label: `${mark("")}Claude Code login`, description: this.planOf(""), detail: "The account `claude auth login` saved, as in the terminal" },
+      ...this.accounts().map((a) => ({ id: a.id, label: mark(a.id) + a.label, description: a.plan || "", buttons: [remove] })),
+      { id: "add", label: "$(add) Add account…", detail: "Sign in with another Claude subscription" },
+    ];
+    const qp = vscode.window.createQuickPick();
+    qp.title = `Claude account for ${c.title ? `"${c.title}"` : "this chat"}`;
+    qp.placeholder = "This chat uses it from its next message; new chats start on it too";
+    qp.items = items();
+    qp.onDidTriggerItemButton(async ({ item }) => { await this.removeAccount(item.id); qp.items = items(); });
+    qp.onDidAccept(() => {
+      const it = qp.selectedItems[0];
+      qp.hide();
+      if (it?.id === "add") this.addAccount(null, c);
+      else if (it && it.id !== c.account) this.useAccount(it.id, c);
+    });
+    qp.onDidHide(() => qp.dispose());
+    qp.show();
+  }
+
+  // Claude Code's own `claude setup-token` signs in with the other account (in the browser) and prints a long-lived
+  // token; it's pasted here once and kept in VS Code's secret storage. `again`: a new token for an account already added.
+  async addAccount(again = null, c = this.current()) {
+    if (again?.kind === "login") return this.addLoginAccount(again, c);
+    if (!again) {
+      const kind = await vscode.window.showQuickPick([
+        { label: "$(account) Full login", description: "recommended", detail: "Signs in the way Claude Code does: Remote Control and the usage page work", kind: "login" },
+        { label: "$(key) Token", description: "claude setup-token", detail: "A long-lived token you paste in: chatting only, no Remote Control", kind: "token" },
+      ], { title: "Add a Claude account", placeHolder: "How should this account sign in?" });
+      if (!kind) return false;
+      if (kind.kind === "login") return this.addLoginAccount(null, c);
+    }
+    // in a shell, not as the terminal's own process: VS Code closes that terminal the moment setup-token exits,
+    // taking the printed token with it before it can be copied
+    const t = vscode.window.createTerminal({ name: "Claude: Add account", iconPath: new vscode.ThemeIcon("account") });
+    const bin = claudeBin(), win = process.platform === "win32";
+    t.sendText(`${/\s/.test(bin) ? (win ? `& "${bin}"` : `'${bin}'`) : bin} setup-token`);
+    t.show();
+    const token = (await vscode.window.showInputBox({
+      title: again ? `New sign-in for ${again.label}` : "Add a Claude account", password: true, ignoreFocusOut: true,
+      prompt: "Sign in with that account in the browser that opens, then paste the token `claude setup-token` printed in the terminal.",
+      placeHolder: "sk-ant-oat…",
+      validateInput: (v) => (/^sk-ant-\S{20,}$/.test(v.trim()) ? null : "Paste the whole token: it starts with sk-ant-"),
+    }))?.trim();
+    t.dispose();
+    if (!token) return false;
+    const s = await authStatus({ ...process.env, CLAUDE_CODE_OAUTH_TOKEN: token });
+    if (!s?.loggedIn) return void vscode.window.showErrorMessage("Clawd: that token didn't sign in. Run Add account again and paste the whole token.");
+    const list = this.accounts();
+    const same = again || list.find((a) => s.email && a.label === s.email);
+    const label = s.email || same?.label || (await vscode.window.showInputBox({ title: "Name this account", value: `Account ${list.length + 1}`, ignoreFocusOut: true })) || `Account ${list.length + 1}`;
+    const id = same?.id || require("crypto").randomUUID().slice(0, 8);
+    await this.context.secrets.store(`clawd.account.${id}`, token);
+    const entry = { id, label, plan: s.subscriptionType || same?.plan || "" };
+    await this.state.update("accounts", same ? list.map((a) => (a.id === id ? entry : a)) : [...list, entry]);
+    accountEnv.set(id, { CLAUDE_CODE_OAUTH_TOKEN: token });
+    return this.accountAdded(id, label, c);
+  }
+
+  accountAdded(id, label, c) {
+    if (c.account === id && !c.busy) c.restart(); // a new sign-in for the account this chat is on: its CLI picks it up
+    this.useAccount(id, c);
+    vscode.window.showInformationMessage(`Clawd: ${c.title ? `"${c.title}"` : "this chat"} now chats as ${label}.`);
+    return true;
+  }
+
+  // A full login: Claude Code's own `claude auth login` in the account's config folder (linkConfig), watched with
+  // `claude auth status` there until it's signed in. Nothing secret is kept by Clawd: the login lives in that folder.
+  async addLoginAccount(again = null, c = this.current()) {
+    const id = again?.id || require("crypto").randomUUID().slice(0, 8), dir = this.accountDir(id);
+    linkConfig(dir);
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: dir };
+    const key = (s) => (s?.loggedIn ? `${s.email}|${s.loginExpiresAt}|${s.authMethod}` : "");
+    const before = key(await authStatus(env));
+    const t = vscode.window.createTerminal({ name: "Claude: Add account", shellPath: claudeBin(), shellArgs: ["auth", "login"], env: { CLAUDE_CONFIG_DIR: dir }, iconPath: new vscode.ThemeIcon("account") });
+    t.show();
+    let closed = false;
+    const sub = vscode.window.onDidCloseTerminal((x) => { if (x === t) closed = true; });
+    let s = null;
+    for (let started = Date.now(); Date.now() - started < 10 * 60 * 1000; ) { // the browser sign-in, at most 10 minutes
+      await new Promise((r) => setTimeout(r, 3000));
+      const wasClosed = closed, now = await authStatus(env); // closed before this check: it's the last one
+      if (now?.loggedIn && key(now) !== before) { s = now; break; }
+      if (wasClosed) break;
+    }
+    sub.dispose();
+    t.dispose();
+    if (!s) {
+      if (!again) fs.rmSync(dir, { recursive: true, force: true }); // links only: never what they point to
+      vscode.window.showWarningMessage("Clawd: the account wasn't added: the sign-in didn't finish.");
+      return false;
+    }
+    const list = this.accounts(), label = s.email || again?.label || `Account ${list.length + 1}`;
+    const entry = { id, label, plan: s.subscriptionType || again?.plan || "", kind: "login" };
+    await this.state.update("accounts", again ? list.map((a) => (a.id === id ? entry : a)) : [...list, entry]);
+    accountEnv.set(id, { CLAUDE_CONFIG_DIR: dir });
+    return this.accountAdded(id, label, c);
+  }
+
+  // The plan the CLI reported, kept with the account it belongs to.
+  savePlan(plan, id) {
+    if (!id) return this.state.update("defaultPlan", plan);
+    this.state.update("accounts", this.accounts().map((a) => (a.id === id ? { ...a, plan } : a)));
+  }
+
+  // Its chats fall back to Claude Code's login (Chat.account), from their next message.
+  async removeAccount(id) {
+    if (this.isLogin(id)) fs.rmSync(this.accountDir(id), { recursive: true, force: true }); // its own login; links are just unlinked
+    await this.context.secrets.delete(`clawd.account.${id}`);
+    await this.state.update("accounts", this.accounts().filter((a) => a.id !== id));
+    accountEnv.delete(id);
+    delete this.usages[id];
+    if (this.state.get("account") === id) await this.state.update("account", "");
+    for (const c of this.chats.values()) c.postSettings();
+    this.updateUsage();
+  }
+
+  // Sign in with Claude Code's own flow (`claude auth login`, which opens the browser) in a terminal, then watch
+  // `claude auth status` until the login changes: an expired login can still report loggedIn, so a new expiry counts too.
+  async login(c = this.current()) {
+    // an added account signs in again its own way (its folder's login, or a new token); this only renews Claude Code's
+    if (c.account) {
+      if (await this.addAccount(this.accounts().find((a) => a.id === c.account), c)) c.post({ type: "loggedIn", who: this.labelOf(c.account) });
+      return;
+    }
+    if (this.loginTerm) return this.loginTerm.show();
+    const before = await authStatus(), key = (s) => s?.loggedIn ? `${s.email}|${s.loginExpiresAt}|${s.authMethod}` : "";
+    const t = (this.loginTerm = vscode.window.createTerminal({ name: "Claude: Log in", shellPath: claudeBin(), shellArgs: ["auth", "login"], iconPath: new vscode.ThemeIcon("account") }));
+    t.show();
+    const started = Date.now();
+    const check = async (last) => {
+      const s = await authStatus();
+      if (s?.loggedIn && key(s) !== key(before)) return done(s);
+      if (last) return done(null);
+      if (this.loginTerm === t && Date.now() - started < 10 * 60e3) this.loginTimer = setTimeout(() => check(false), 3000);
+    };
+    let finished = false;
+    const done = (s) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(this.loginTimer);
+      closed.dispose();
+      if (this.loginTerm === t) this.loginTerm = null;
+      if (!s) return vscode.window.showWarningMessage("Clawd: still not logged in to Claude.", "Try again").then((v) => v && this.login());
+      t.dispose(); // done with it, whether the CLI exited or still waits for a key press
+      for (const c of this.chats.values()) if (!c.busy) c.shutdown(); // idle chats start again with the new login on their next message
+      this.post({ type: "loggedIn", who: s.email || "" });
+    };
+    const closed = vscode.window.onDidCloseTerminal((x) => x === t && (clearTimeout(this.loginTimer), check(true)));
+    this.loginTimer = setTimeout(() => check(false), 3000);
+  }
+
   // A terminal session picked up here (right-click a terminal tab → Continue in Clawd): the chat of the `claude` running
   // in that terminal, from the ~/.claude/sessions/<pid>.json each one keeps, in whatever folder it was started.
   async continueFromTerminal(term) {
@@ -1651,7 +1954,7 @@ class ChatProvider {
     if (c.sessionId) (this.seen ||= new Set()).add(c.sessionId); // written by this window, so no "open in a terminal" warning
     this.saveTabs();
     if (c.sessionId && !this.ws.get("chatPrefs")?.[c.sessionId]) c.savePrefs(); // a new chat's picks, now it has an id to keep them under
-    c.panel?.webview.postMessage({ type: "tabState", sessionId: c.sessionId }); // what a reload reopens in this tab
+    c.panel?.webview.postMessage({ type: "tabState", sessionId: c.sessionId, cwd: c.cwd }); // what a reload reopens in this tab
     this.postSessions(); // a chat got its title: it now belongs in Recent chats
     if (c.panel) c.panel.title = c.title || "Clawd";
     this.post({ type: "chatTitle", chat: c.key, title: c.title });
@@ -1678,12 +1981,15 @@ class ChatProvider {
 
   // Opt-in (clawd.pollUsage, or a click on the usage card's refresh button): it's the one request Clawd makes itself,
   // with the login Claude Code saved.
+  // For the account of the chat on screen.
   async fetchUsage(force = false, clicked = false) {
-    if (!(clicked || vscode.workspace.getConfiguration("clawd").get("pollUsage")) || this.fetchingUsage || (!force && this.usage?.updated > Date.now() - USAGE_POLL / 2)) return;
-    this.fetchingUsage = true;
+    const id = this.current().account, prev = this.usages[id];
+    if (!(clicked || vscode.workspace.getConfiguration("clawd").get("pollUsage")) || this.fetchingUsage.has(id) || (!force && prev?.updated > Date.now() - USAGE_POLL / 2)) return;
+    this.fetchingUsage.add(id);
     this.post({ type: "usageLoading", on: true }); // the usage card's skeleton
     try {
-      const dir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+      if (id && !this.isLogin(id)) return await this.probeUsage(id); // a setup token can't read the usage endpoint (inference scope only)
+      const dir = id ? this.accountDir(id) : process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
       const auth = JSON.parse(fs.readFileSync(path.join(dir, ".credentials.json"), "utf8")).claudeAiOauth;
       if (!auth?.accessToken || auth.expiresAt < Date.now()) return; // the CLI refreshes it on its next run
       const r = await fetch("https://api.anthropic.com/api/oauth/usage", {
@@ -1696,24 +2002,40 @@ class ChatProvider {
       const session = win(j.five_hour), weekly = win(j.seven_day);
       if (!session && !weekly) return;
       const full = [session, weekly].filter((x) => x?.used >= 1);
-      this.usage = {
-        ...this.usage, session, weekly,
+      this.usages[id] = {
+        ...prev, session, weekly,
         status: full.length ? "rejected" : "allowed",
         resetsAt: full.length ? Math.max(...full.map((x) => x.resetsAt || 0)) : null,
-        usingOverage: this.usage?.usingOverage && !!j.extra_usage?.is_enabled,
-        overage: j.extra_usage ? (j.extra_usage.is_enabled ? this.usage?.overage || "allowed" : "rejected") : this.usage?.overage,
+        usingOverage: prev?.usingOverage && !!j.extra_usage?.is_enabled,
+        overage: j.extra_usage ? (j.extra_usage.is_enabled ? prev?.overage || "allowed" : "rejected") : prev?.overage,
         updated: Date.now(),
       };
-      this.state.update("usage", this.usage);
+      this.state.update("usages", this.usages);
       this.updateUsage();
     } catch {} // offline, no credentials file (e.g. macOS keychain): keep the last reading
-    finally { this.fetchingUsage = false; this.post({ type: "usageLoading", on: false }); }
+    finally { this.fetchingUsage.delete(id); this.post({ type: "usageLoading", on: false }); }
   }
 
-  setUsage(info) {
+  // An added account's usage: the rate-limit headers on a 1-token Haiku request (Claude Code's own quota check does the
+  // same), shaped like the CLI's rate_limit_event.
+  async probeUsage(id) {
+    const r = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST", signal: AbortSignal.timeout(15000),
+      headers: { Authorization: `Bearer ${accountEnv.get(id)?.CLAUDE_CODE_OAUTH_TOKEN}`, "anthropic-beta": "oauth-2025-04-20", "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-haiku-4-5", max_tokens: 1, messages: [{ role: "user", content: "quota" }] }),
+    });
+    const h = (k) => r.headers.get(`anthropic-ratelimit-unified-${k}`);
+    const win = (w) => h(`${w}-utilization`) != null && { utilization: +h(`${w}-utilization`), resetsAt: +h(`${w}-reset`) || null };
+    const five = win("5h"), seven = win("7d");
+    if (!five && !seven) return;
+    this.setUsage({ unifiedWindows: { five_hour: five, seven_day: seven }, status: h("status") || "allowed", resetsAt: +h("reset") || null, overageStatus: h("overage-status") || undefined }, id);
+  }
+
+  // `id`: the account the reading is for (the chat's that got it).
+  setUsage(info, id = this.current().account) {
     const w = info.unifiedWindows || {};
     const five = w.five_hour || (info.rateLimitType === "five_hour" ? { utilization: info.utilization, resetsAt: info.resetsAt } : null);
-    this.usage = {
+    this.usages[id] = {
       session: five && { used: five.utilization ?? null, resetsAt: five.resetsAt ?? null },
       weekly: w.seven_day && { used: w.seven_day.utilization ?? null, resetsAt: w.seven_day.resetsAt ?? null },
       status: info.status, // allowed | allowed_warning | rejected
@@ -1721,12 +2043,18 @@ class ChatProvider {
       overage: info.overageStatus, usingOverage: !!info.isUsingOverage,
       updated: Date.now(),
     };
-    this.state.update("usage", this.usage);
+    this.state.update("usages", this.usages);
     this.updateUsage();
   }
 
+  // What a usage card shows: the account of the chat it's in.
+  usageMsg(c) {
+    return { type: "usage", usage: this.usages[c.account] || null, plan: this.planOf(c.account), account: this.labelOf(c.account), poll: !!vscode.workspace.getConfiguration("clawd").get("pollUsage") };
+  }
+
   updateUsage() {
-    this.post({ type: "usage", usage: this.usage, plan: this.plan, poll: !!vscode.workspace.getConfiguration("clawd").get("pollUsage") });
+    this.view?.webview.postMessage(this.usageMsg(this.active));
+    for (const c of this.chats.values()) c.panel?.webview.postMessage(this.usageMsg(c));
     const item = this.statusItem;
     if (!item) return;
     const pct = (x) => (x?.used == null ? null : Math.round(x.used * 100));
@@ -1737,7 +2065,8 @@ class ChatProvider {
       : worst >= 80 ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined;
     const when = (t) => t ? new Date(t * 1000).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" }) : "";
     const md = new vscode.MarkdownString(undefined, true);
-    md.appendMarkdown(`**Clawd**${this.plan ? ` · ${this.plan}` : ""}\n\n`);
+    md.isTrusted = { enabledCommands: ["clawd.switchAccount"] };
+    md.appendMarkdown(`**Clawd** · ${this.labelOf(this.current().account) || "Claude Code login"}${this.plan ? ` · ${this.plan}` : ""} · [Switch account](command:clawd.switchAccount)\n\n`);
     if (s == null && wk == null) md.appendMarkdown("No usage data yet. Send a message to load your limits.\n\n");
     if (s != null) md.appendMarkdown(`$(clock) Session: **${s}%** used · resets ${when(this.usage.session.resetsAt)}\n\n`);
     if (wk != null) md.appendMarkdown(`$(calendar) Weekly: **${wk}%** used · resets ${when(this.usage.weekly.resetsAt)}\n\n`);
@@ -1747,7 +2076,10 @@ class ChatProvider {
 
   showUsage() {
     this.fetchUsage(true, true); // opening the card is asking for the latest numbers
-    if (this.view) { this.view.show?.(true); this.post({ type: "showUsage" }); }
+    // one card, where you're looking: the focused editor-tab chat, else the sidebar
+    const tab = this.current().panel;
+    if (tab) return tab.webview.postMessage({ type: "showUsage" });
+    if (this.view) { this.view.show?.(true); this.view.webview.postMessage({ type: "showUsage" }); }
     else this.usageRequested = true; // panel not open yet: show the card once it loads
     vscode.commands.executeCommand("clawd.chat.focus");
   }
@@ -1877,6 +2209,13 @@ class ChatProvider {
       .slice(0, limit)
       .map((s) => ({ ...s, title: sessionTitle(s.file) }))
       .filter((s) => s.title);
+    // The dropped copies leave the folder, so every other list (Copilot's Sessions view, claude --resume) shows the chat
+    // once too. Not a copy a chat here still uses (Redo goes back to its old branch), or one a CLI is running.
+    const used = new Set([...this.chats.values()].flatMap((c) => [c.sessionId, ...c.redoStack.map((r) => r.sessionId)]));
+    for (const id of this.ws.get("openChats")?.ids || []) used.add(id); // tabs a reload hasn't reopened yet
+    const running = runningSessions();
+    for (const id of moved.keys()) if (!used.has(id) && !running.has(id)) archiveCopy(this.sessionDir(), id);
+    this.lastMoved = moved;
     // Chats with the same title (e.g. one conversation carried on in the terminal and here) show their last prompt to tell them apart.
     for (const s of list) if (list.some((o) => o !== s && o.title === s.title)) s.note = lastPrompt(s.file);
     this.followPins(moved);
@@ -1945,7 +2284,9 @@ class ChatProvider {
         if (mine !== seq) return;
         qp.busy = false;
         const byId = new Map(recent.map((s) => [s.id, s]));
-        const found = ids.map((id) => byId.get(id) || this.session(id)).filter((s) => s?.title);
+        // a match in an old copy of a chat counts for the chat's current file, listed once
+        const latest = (id) => { for (let n = 0; this.lastMoved?.has(id) && n < 100; n++) id = this.lastMoved.get(id); return id; };
+        const found = [...new Set(ids.map(latest))].map((id) => byId.get(id) || this.session(id)).filter((s) => s?.title);
         const hit = new Set(found.map((s) => s.id));
         qp.items = [...found.map((s) => item(s, true)), ...recent.filter((s) => !hit.has(s.id)).map((s) => item(s))];
       }, 250);
@@ -2345,6 +2686,39 @@ function latestCopies(list, moved = new Map()) {
   }).map(([s]) => s);
 }
 
+// Old copies of a chat (see latestCopies) move to this subfolder: Claude Code, the Agent SDK (VS Code's Copilot
+// Sessions view lists sessions through it, sdk-cli ones included) and Clawd's history only read *.jsonl at the top.
+// ponytail: never pruned; deleting the folder only loses old branches.
+const HISTORY = ".clawd-history";
+function archiveCopy(dir, id) {
+  const to = path.join(dir, HISTORY);
+  try {
+    fs.mkdirSync(to, { recursive: true });
+    fs.renameSync(path.join(dir, id + ".jsonl"), path.join(to, id + ".jsonl"));
+    if (fs.existsSync(path.join(dir, id))) fs.renameSync(path.join(dir, id), path.join(to, id)); // its sub-agent transcripts
+  } catch {}
+}
+
+// Back to the top of the folder before any `--resume`: the CLI only finds a chat there, and a copy moved out above can
+// still be wanted (a tab another window or a reload hadn't opened yet, a chat whose CLI had exited).
+function restoreCopy(folder, id) {
+  const dir = path.join(os.homedir(), ".claude", "projects", (folder || "").replace(/[^a-zA-Z0-9]/g, "-"));
+  const from = path.join(dir, HISTORY);
+  try {
+    if (!id || fs.existsSync(path.join(dir, id + ".jsonl")) || !fs.existsSync(path.join(from, id + ".jsonl"))) return;
+    fs.renameSync(path.join(from, id + ".jsonl"), path.join(dir, id + ".jsonl"));
+    if (fs.existsSync(path.join(from, id)) && !fs.existsSync(path.join(dir, id))) fs.renameSync(path.join(from, id), path.join(dir, id));
+  } catch {}
+}
+
+// Sessions a Claude Code CLI is running right now (each keeps ~/.claude/sessions/<pid>.json): never moved under it.
+function runningSessions() {
+  const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"), "sessions");
+  const ids = new Set();
+  try { for (const f of fs.readdirSync(dir)) if (f.endsWith(".json")) try { ids.add(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")).sessionId); } catch {} } catch {}
+  return ids;
+}
+
 // Claude Code's session lists hide a file whose first entry says "sdk-cli". A chat that moved to a new file (a fork,
 // a compaction) hides its old copy there too, as latestCopies does here. The mtime is kept: latestCopies relies on it.
 // "bitsmith" is this extension's old name, still on chats saved before the rename.
@@ -2541,7 +2915,8 @@ function withHistory(file, branch, depth = 0) {
   const older = (typeof c === "string" ? c : Array.isArray(c) ? c.map((b) => b.text || "").join("") : "").match(/read the full transcript at: (\S+?\.jsonl)/)?.[1];
   if (!older || path.resolve(older) === path.resolve(file)) return branch;
   let all;
-  try { all = fs.readFileSync(older, "utf8").split("\n").map(parse).filter(Boolean); } catch { return branch; }
+  const moved = path.join(path.dirname(older), HISTORY, path.basename(older)); // an old copy moved out of the list
+  try { all = fs.readFileSync(fs.existsSync(older) ? older : moved, "utf8").split("\n").map(parse).filter(Boolean); } catch { return branch; }
   const at = all.findIndex((e) => e.uuid === first.uuid);
   if (at < 0) return branch;
   const own = new Set(branch.map((e) => e.uuid));
@@ -2703,6 +3078,7 @@ function activate(context) {
   migrateFromMyAgent(context);
   storageDir = context.globalStorageUri.fsPath;
   const provider = new ChatProvider(context);
+  provider.loadAccounts(); // before any chat's first message starts a CLI
   const tools = new ToolsPanel(provider, context.extensionUri, claudeBin);
   provider.tools = tools;
   const status = vscode.window.createStatusBarItem("clawd.status", vscode.StatusBarAlignment.Right, 100);
@@ -2748,13 +3124,19 @@ function activate(context) {
       const c = provider.current();
       if (!c.sessionId) return vscode.window.showInformationMessage("Send a message first; then the chat can be opened in the terminal.");
       if (c.busy) return vscode.window.showWarningMessage("Stop the current reply first, so the terminal and Clawd don't both write to the chat.");
-      vscode.window.createTerminal({ name: `Claude: ${c.title || "chat"}`, cwd: provider.folder || undefined, shellPath: claudeBin(), shellArgs: ["--resume", c.sessionId], iconPath: new vscode.ThemeIcon("terminal") }).show();
+      restoreCopy(c.folder, c.sessionId);
+      vscode.window.createTerminal({ name: `Claude: ${c.title || "chat"}`, cwd: c.folder || undefined, shellPath: claudeBin(), shellArgs: ["--resume", c.sessionId], env: c.account ? withAccount({}, c.account) : undefined, iconPath: new vscode.ThemeIcon("terminal") }).show();
     }),
     vscode.window.registerWebviewPanelSerializer("clawd.chatTab", { deserializeWebviewPanel: async (panel, state) => {
-      const id = state?.sessionId && fs.existsSync(path.join(provider.sessionDir(), state.sessionId + ".jsonl")) ? state.sessionId : null; // deleted meanwhile: an empty chat
-      provider.openTab(id, panel);
+      const id = state?.sessionId && fs.existsSync(path.join(provider.sessionDir(state.cwd || undefined), state.sessionId + ".jsonl")) ? state.sessionId : null; // deleted meanwhile: an empty chat
+      provider.openTab(id, panel, id && state.cwd);
     } }),
     vscode.commands.registerCommand("clawd.continueFromTerminal", (t) => provider.continueFromTerminal(t)),
+    vscode.commands.registerCommand("clawd.login", () => provider.login()),
+    vscode.commands.registerCommand("clawd.switchAccount", () => provider.switchAccount()),
+    // hides the sidebar chat on screen from the tab row (an editor tab holds one chat: nothing to hide there)
+    vscode.commands.registerCommand("clawd.toggleHideChat", () => (provider.view?.webview)?.postMessage({ type: "toggleHideTab" })),
+    vscode.commands.registerCommand("clawd.toggleRemoteControl", () => { const c = provider.current(); c.setRemote(!c.prefs().remote); }),
     vscode.commands.registerCommand("clawd.addContext", () => provider.pickContext()),
     vscode.commands.registerCommand("clawd.addToChat", (uri, uris) => provider.addUris(uris?.length ? uris : uri ? [uri] : [])),
     vscode.commands.registerCommand("clawd.addSelection", () => provider.addSelection()),
@@ -2781,4 +3163,4 @@ function activate(context) {
   return provider;
 }
 
-module.exports = { activate, applyEdit, replay, sessionTitle, latestCopies, terminalClaude, describeTool, parseUserText, editStats, lastUsage, searchSessions, chatMarkdown, git, riskyEdit, diffRows, pageStart, stepBefore };
+module.exports = { activate, withAccount, linkConfig, restoreCopy, applyEdit, replay, sessionTitle, latestCopies, terminalClaude, errorMsg, describeTool, parseUserText, editStats, lastUsage, searchSessions, chatMarkdown, git, riskyEdit, diffRows, pageStart, stepBefore };
