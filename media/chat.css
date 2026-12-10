@@ -333,9 +333,6 @@ body.busy .edit-btn { display: none; }
 .usage-card { position: fixed; right: 10px; bottom: 10px; z-index: 80; width: min(330px, calc(100vw - 20px)); padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; border-radius: 10px; border: 1px solid var(--vscode-editorHoverWidget-border, var(--border)); background: var(--vscode-editorHoverWidget-background, var(--surface)); box-shadow: 0 12px 32px rgba(0,0,0,.4); animation: fadein .14s ease-out; }
 .usage-head { display: flex; align-items: center; gap: 8px; }
 .account-tag { max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 5px; border-radius: 8px; font-size: 0.85em; background: color-mix(in srgb, var(--vscode-textLink-foreground) 18%, transparent); color: var(--vscode-textLink-foreground); }
-.usage-card .account-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 4px 6px; border: 1px solid var(--vscode-widget-border, transparent); border-radius: var(--radius, 4px); background: none; color: var(--vscode-foreground); font: inherit; font-size: 0.9em; text-align: left; cursor: pointer; }
-.usage-card .account-row:hover { background: var(--vscode-toolbar-hoverBackground); }
-.usage-card .account-row .codicon { flex: none; color: var(--vscode-descriptionForeground); }
 .head-logo { font-size: 18px; color: var(--vscode-textLink-foreground); }
 .usage-head .plan { white-space: nowrap; font-size: 0.82em; padding: 1px 7px; border-radius: 10px; background: color-mix(in srgb, var(--vscode-textLink-foreground) 18%, transparent); color: var(--vscode-textLink-foreground); font-weight: 600; }
 .usage-row { display: flex; flex-direction: column; gap: 4px; padding-top: 10px; border-top: 1px solid var(--border); }

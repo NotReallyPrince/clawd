@@ -319,12 +319,6 @@ modelBtn.onclick = () => {
     // this chat only: continue it from claude.ai/code or the Claude app while this window is open
     { value: "remote", label: "Remote Control", icon: "broadcast", title: "Continue this chat from claude.ai/code or the Claude app (this chat only)",
       toggle: remoteOn(), onToggle: (on) => send({ type: "setRemote", on }) },
-    // this chat's Claude account (new chats start on the last one picked)
-    { value: "account", label: "Account", icon: "account", hint: accountLabel().split("@")[0], sub: {
-      options: [{ value: "", label: "Claude Code login", title: "The account `claude auth login` saved, as in the terminal" },
-        ...(S.accounts || []).map((a) => ({ value: a.id, label: a.label })),
-        { sep: true }, { value: "add", label: "Add account…", icon: "add" }],
-      current: S.accountId || "", onPick: (v) => send(v === "add" ? { type: "addAccount" } : { type: "useAccount", id: v }) } },
     more.length && { sep: true },
     more.length && { value: "more", label: "More models", sub: {
       options: more.map((m) => ({ value: m.value, label: m.displayName || m.value, title: m.description })), current: cur, onPick: pick } },
@@ -1394,9 +1388,6 @@ function renderUsage() {
       h("span", { class: "grow" }),
       h("button", { class: "primary small", onclick: () => send({ type: "openUsagePage" }) }, "Manage"),
       h("button", { class: "icon-btn", title: "Close", onclick: () => usageCard.classList.add("hidden") }, icon("close"))),
-    // its own row: an email doesn't fit beside the title in a sidebar
-    h("button", { class: "account-row", title: `${S.account || "Claude Code login"}: switch this chat's Claude account`, onclick: () => send({ type: "switchAccount" }) },
-      icon("account"), h("span", { class: "ellipsis grow" }, S.account || "Claude Code login"), h("span", { class: "muted small" }, "Switch"), icon("chevron-down")),
     ...rows,
     // without clawd.pollUsage the only source is Claude Code's own reading, which comes with each reply
     h("div", { class: "usage-foot muted small" }, icon("info"), h("span", { class: "grow" }, S.usageLoading ? "Loading your usage…"

@@ -8,8 +8,8 @@
   keeps its process (and so its remote session) while you work in other chats, and reconnects after a restart or
   when you reopen it.
 - **A Claude account per chat:** add other Claude subscription accounts and pick one for each chat, so an office
-  chat and a personal chat can run side by side (**Account** in the model menu, **Clawd: Switch Claude Account**, or
-  the account name on the usage card). **Add account…** offers a **Full login** (`claude auth login` in the account's own
+  chat and a personal chat can run side by side (**Switch Claude Account** in the **…** menu at the top, or **Clawd:
+  Switch Claude Account**). **Add account…** offers a **Full login** (`claude auth login` in the account's own
   Claude Code folder, which links chats and settings to `~/.claude`; Remote Control and the usage page work) or a
   **Token** (`claude setup-token`, chatting only, kept in VS Code's secret storage). A chat keeps its account when reopened, and new chats start on the last one picked.
   Chat history stays shared. Plan usage, the plan label and the Log in button follow the chat's account.
