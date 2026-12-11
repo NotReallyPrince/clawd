@@ -133,6 +133,8 @@ button.small { padding: 1px 8px; min-height: 22px; font-size: 0.92em; }
 .step .status .codicon-check { color: var(--add); }
 .step.error .status, .step.error .title { color: var(--del); }
 .step .step-icon { opacity: .75; flex: none; }
+.step .bg-btn { flex: none; padding: 0 3px; min-height: 18px; }
+.step:not(.running) .bg-btn { display: none; } /* only while it runs */
 .step .meta { margin-left: auto; padding-left: 6px; white-space: nowrap; font-size: 0.9em; display: inline-flex; gap: 4px; flex: none; }
 .step-box > summary { list-style: none; cursor: default; border-radius: 4px; padding: 0 4px; margin: 0 -4px; }
 .step-box > summary::-webkit-details-marker { display: none; }

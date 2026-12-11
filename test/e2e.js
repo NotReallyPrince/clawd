@@ -166,6 +166,30 @@ for (const t of ["Failed to authenticate: OAuth session expired and could not be
   assert.strictEqual(ext.errorMsg(t).auth, true, t);
 for (const t of ["API Error: 529 Overloaded", "No conversation found with session ID: x", "Login page returned 500 while testing"])
   assert.strictEqual(ext.errorMsg(t).auth, undefined, t);
+// OpenAI-compatible translator: Messages ↔ chat/completions
+{
+  const { toOpenAI, fromOpenAI } = require("../openai-proxy");
+  const acct = { models: ["m1", "m2"], model: "m1" };
+  const o = toOpenAI({ model: "claude-haiku-4-5", system: [{ type: "text", text: "sys" }], stream: true, tool_choice: { type: "any" },
+    tools: [{ name: "Bash", description: "run", input_schema: { type: "object" } }, { type: "web_search_20250305", name: "web_search" }],
+    messages: [
+      { role: "user", content: [{ type: "text", text: "hi" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "AAA" } }] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }, { type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: "a.txt" }] }, { type: "text", text: "next" }] },
+    ] }, acct);
+  assert.strictEqual(o.model, "m1", "a model the API doesn't list goes to the default");
+  assert.deepStrictEqual(o.messages.map((m) => m.role), ["system", "user", "assistant", "tool", "user"]);
+  assert.strictEqual(o.messages[1].content[1].image_url.url, "data:image/png;base64,AAA");
+  assert.deepStrictEqual(o.messages[2].tool_calls[0], { id: "t1", type: "function", function: { name: "Bash", arguments: '{"command":"ls"}' } });
+  assert.deepStrictEqual(o.messages[3], { role: "tool", tool_call_id: "t1", content: "a.txt" });
+  assert.strictEqual(o.tools.length, 1, "server tools are left out");
+  assert.strictEqual(o.tool_choice, "required");
+  assert.strictEqual(toOpenAI({ model: "m2", messages: [] }, acct).model, "m2", "a listed model is used as asked");
+  const r = fromOpenAI({ choices: [{ message: { content: "hey", tool_calls: [{ id: "c1", function: { name: "Read", arguments: '{"file_path":"x"}' } }] }, finish_reason: "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } }, "m1");
+  assert.strictEqual(r.stop_reason, "tool_use");
+  assert.deepStrictEqual(r.content[1], { type: "tool_use", id: "c1", name: "Read", input: { file_path: "x" } });
+  assert.deepStrictEqual(r.usage, { input_tokens: 3, output_tokens: 2 });
+}
 console.log("pure checks ok");
 
 // ---------- live checks ----------

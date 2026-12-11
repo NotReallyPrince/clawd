@@ -2,6 +2,15 @@
 
 ## 1.0.5
 
+- **OpenAI-compatible APIs as accounts:** **Add account… → OpenAI-compatible API** takes a base URL and key, fetches
+  the API's models and asks for a default. Chats on it keep Claude Code's tools, edits and agents: a local translator
+  (127.0.0.1, per-session secret) turns its requests into `/chat/completions` calls and back. The model menu lists
+  the API's models. **Switch Claude Account** is now **Switch Account**.
+- **Run in background:** a button on a running command or agent (and Ctrl+B in the chat) lets it go on in the
+  background while the reply continues, as Ctrl+B does in Claude Code's terminal.
+- **Switch chat tabs** with Ctrl+Shift+Right / Ctrl+Shift+Left.
+- **Bypass approvals** now also lets edits outside the folder and to command-running files through without asking.
+- **Fix: an agent's prompt** shows above its steps, not below them.
 - **Remote Control per chat:** a **Remote Control** switch in the model menu (also **Clawd: Toggle Remote Control for
   This Chat** and the tab's **…** menu) connects that chat to claude.ai/code and the Claude app, through Claude Code's
   own Remote Control. A bar above the input shows the status, with **Open**, **Copy link** and **Turn off**. The chat

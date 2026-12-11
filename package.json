@@ -160,7 +160,7 @@
       },
       {
         "command": "clawd.switchAccount",
-        "title": "Switch Claude Account",
+        "title": "Switch Account",
         "category": "Clawd",
         "icon": "$(account)"
       },
@@ -169,6 +169,22 @@
         "title": "Hide or Show Chat Tab",
         "category": "Clawd",
         "icon": "$(eye-closed)"
+      },
+      {
+        "command": "clawd.nextTab",
+        "title": "Next Chat Tab",
+        "category": "Clawd"
+      },
+      {
+        "command": "clawd.prevTab",
+        "title": "Previous Chat Tab",
+        "category": "Clawd"
+      },
+      {
+        "command": "clawd.backgroundTasks",
+        "title": "Run Current Command in Background",
+        "category": "Clawd",
+        "icon": "$(run-below)"
       },
       {
         "command": "clawd.toggleRemoteControl",
@@ -304,11 +320,6 @@
           "group": "clawd@3"
         },
         {
-          "command": "clawd.switchAccount",
-          "when": "view == clawd.chat",
-          "group": "clawd@4"
-        },
-        {
           "command": "clawd.toggleRemoteControl",
           "when": "view == clawd.chat",
           "group": "clawd@5"
@@ -420,9 +431,31 @@
         "mac": "cmd+shift+alt+i"
       },
       {
+        "command": "clawd.switchAccount",
+        "key": "ctrl+shift+alt+a",
+        "mac": "cmd+shift+alt+a"
+      },
+      {
         "command": "clawd.toggleHideChat",
         "key": "ctrl+shift+alt+h",
         "mac": "cmd+shift+alt+h"
+      },
+      {
+        "command": "clawd.nextTab",
+        "key": "ctrl+shift+right",
+        "mac": "cmd+shift+right",
+        "when": "focusedView == clawd.chat"
+      },
+      {
+        "command": "clawd.prevTab",
+        "key": "ctrl+shift+left",
+        "mac": "cmd+shift+left",
+        "when": "focusedView == clawd.chat"
+      },
+      {
+        "command": "clawd.backgroundTasks",
+        "key": "ctrl+b",
+        "when": "focusedView == clawd.chat || activeWebviewPanelId == clawd.chatTab"
       },
       {
         "command": "clawd.addSelection",

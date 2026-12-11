@@ -165,6 +165,13 @@ function toggleHideTab() {
   if (hidden.length) { for (const c of hidden) c.hiddenTab = false; return renderTabs(); }
   if (shown) hideTab(shown);
 }
+// Ctrl+Shift+Right / Ctrl+Shift+Left: the next or previous tab in the row (hidden ones skipped), wrapping around.
+function cycleTab(dir) {
+  const list = [...chats.values()].filter((c) => !c.hiddenTab);
+  if (list.length < 2) return;
+  const next = list[(list.indexOf(shown) + dir + list.length) % list.length];
+  showChat(next.key, true);
+}
 // Middle-click on a tab does this too: the chat looks closed, and the shortcut brings it back.
 function hideTab(c) {
   const next = [...chats.values()].find((x) => x !== c && !x.hiddenTab);
@@ -265,6 +272,7 @@ function setSetting(key, value) {
 const accountLabel = () => (S.accountId && S.accounts?.find((a) => a.id === S.accountId)?.label) || "Claude Code login";
 
 function currentModel() {
+  if (S.apiModels) { const v = S.model === "default" || !S.apiModels.includes(S.model) ? S.apiDefault : S.model; return { value: v, displayName: v }; }
   return S.models.find((m) => m.value === S.model) || { value: S.model, displayName: S.model };
 }
 
@@ -292,6 +300,7 @@ modeBtn.onclick = () => {
 // Like Claude's model menu: the latest of each family, Effort, then older models under More models
 const MAIN_MODELS = ["fable", "opus", "sonnet", "haiku"];
 modelBtn.onclick = () => {
+  if (S.apiModels) return apiModelMenu();
   const ms = S.models.length ? S.models : [{ value: "default", displayName: "Default" }];
   let main = ms.filter((m) => MAIN_MODELS.includes(m.value)).sort((a, b) => MAIN_MODELS.indexOf(a.value) - MAIN_MODELS.indexOf(b.value));
   if (!main.length) main = ms;
@@ -324,6 +333,20 @@ modelBtn.onclick = () => {
       options: more.map((m) => ({ value: m.value, label: m.displayName || m.value, title: m.description })), current: cur, onPick: pick } },
   ].filter(Boolean), cur, pick);
 };
+// A chat on an OpenAI-compatible API account: that API's models (fetched when it was added), the default first.
+function apiModelMenu() {
+  const cur = currentModel().value, all = S.apiModels, rest = all.filter((m) => m !== S.apiDefault);
+  const opt = (m) => ({ value: m, label: m, description: m === S.apiDefault ? "default for this account" : "" });
+  const main = [S.apiDefault, ...rest.slice(0, 7)].filter(Boolean), more = rest.slice(7);
+  menu(modelBtn, "", [
+    ...main.map(opt),
+    more.length && { sep: true },
+    more.length && { value: "more", label: `More models (${more.length})`, sub: { options: more.map(opt), current: cur, onPick: (v) => setSetting("model", v) } },
+    { sep: true },
+    { value: "browser", label: "Browser tools", icon: "globe", title: "Let Claude open and use web pages in its own Chrome (every chat, from the next message)",
+      toggle: !!S.browser, onToggle: (on) => setSetting("browser", on) },
+  ].filter(Boolean), cur, (v) => setSetting("model", v));
+}
 policyBtn.onclick = () => menu(policyBtn, "Approvals", POLICIES, S.policy, (v) => setSetting("policy", v));
 
 // ---------- context chips ----------
@@ -740,7 +763,11 @@ function stepBox(m) {
     : m.detail ? h(m.code ? "code" : "span", { class: "detail ellipsis", title: m.detail }, m.detail) : null;
   const row = h("summary", { class: "step running", "data-id": m.id, onclick: (e) => { if (!box.classList.contains("has-body")) e.preventDefault(); else box.dataset.touched = "1"; } },
     h("span", { class: "status" }, icon("loading", "spin")), icon(m.icon || "tools", "step-icon"), h("span", { class: "title" }, m.title), subject,
-    h("span", { class: "meta" }), icon("chevron-right", "chev step-chev"));
+    h("span", { class: "meta" }),
+    // a running command or agent can go on in the background, as Ctrl+B does in Claude Code's terminal
+    !m.parent && /^(Bash|Agent|Task)$/.test(m.name) ? h("button", { class: "icon-btn bg-btn", title: "Run in background (Ctrl+B): the reply goes on while it runs",
+      onclick: (e) => { e.preventDefault(); e.stopPropagation(); e.currentTarget.disabled = true; send({ type: "backgroundTask", id: m.id }); } }, icon("run-below")) : "",
+    icon("chevron-right", "chev step-chev"));
   const box = h("details", { class: "step-box" }, row, h("div", { class: "step-body" }));
   row.dataset.start = m.at || Date.now(); // for the step's duration
   if (m.name === "Grep" || m.name === "Glob") { box.search = m.name; box.searchPath = m.searchPath; }
@@ -756,7 +783,8 @@ function addChildStep(m) {
   if (!parent) return;
   const pbox = parent.parentElement;
   let subs = $(":scope > .step-body > .substeps", pbox);
-  if (!subs) { subs = h("div", { class: "substeps" }); $(".step-body", pbox).prepend(subs); pbox.classList.add("has-body"); }
+  // after the agent's prompt (already in the body), before its output (added when it ends)
+  if (!subs) { subs = h("div", { class: "substeps" }); $(".step-body", pbox).append(subs); pbox.classList.add("has-body"); }
   subs.append(stepBox(m));
   if (!pbox.dataset.touched) pbox.open = true;
   const n = subs.children.length;
@@ -1586,11 +1614,12 @@ function handle(m) {
     case "status": if (turn) working(true, m.text); return;
     case "fileResults": if (mention && m.q === mention.q) { mention.items = m.items; mention.index = 0; renderSlash(); } return;
     case "agentProgress": { const row = stepRow(m.toolUseId); if (row && m.text) row.title = m.text; return; }
-    case "settings": Object.assign(S, { model: m.model, effort: m.effort, ultracode: m.ultracode, browser: m.browser, mode: m.mode, policy: m.policy, agents: m.agents || [], accountId: m.account || "", accounts: m.accounts || [] }); return renderToolbar();
+    case "settings": Object.assign(S, { model: m.model, effort: m.effort, ultracode: m.ultracode, browser: m.browser, mode: m.mode, policy: m.policy, agents: m.agents || [], accountId: m.account || "", accounts: m.accounts || [], apiModels: m.apiModels || null, apiDefault: m.apiDefault || "" }); return renderToolbar();
     case "remote": cur.remote = m; renderRemote(); return cur === shown && renderToolbar();
     case "init": S.models = m.models; S.commands = m.commands; return renderToolbar();
     case "usage": S.usage = m.usage; S.plan = m.plan; S.pollUsage = m.poll; S.account = m.account; return renderUsage();
     case "toggleHideTab": return toggleHideTab();
+    case "cycleTab": return cycleTab(m.dir);
     case "showUsage": renderUsage(); usageCard.classList.toggle("hidden"); return;
     case "usageLoading": S.usageLoading = m.on; return renderUsage();
     case "loggedIn": return loggedIn(m.who);
@@ -1616,6 +1645,7 @@ function handle(m) {
     case "thinking": return addThinkingText(m.text);
     case "tool": return addStep(m);
     case "toolResult": return stepResult(m);
+    case "backgroundRetry": { const b = stepRow(m.id)?.querySelector(".bg-btn"); if (b) b.disabled = false; return; }
     case "stepUndone": {
       const row = stepRow(m.id), btn = row && $(".undo-step", row.parentElement);
       if (!row) return;

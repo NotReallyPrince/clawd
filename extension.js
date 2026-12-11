@@ -72,6 +72,16 @@ let storageDir = null; // the extension's global storage folder, set on activati
 // passes its `claude setup-token` token, which the CLI prefers to the saved login. ~/.claude, and so every chat, is shared.
 // A full-login account instead gets its own config folder (CLAUDE_CONFIG_DIR, see linkConfig).
 const accountEnv = new Map(); // added account id → what its CLI gets; loaded up front (spawning a CLI can't wait)
+// An OpenAI-compatible API account goes through Clawd's local translator (openai-proxy.js): the CLI talks Messages to it.
+const { createProxy, fetchModels } = require("./openai-proxy");
+const apiAccounts = new Map(); // id → { baseUrl, key, models, model }
+const proxy = createProxy((id) => apiAccounts.get(id) || null);
+function apiEnv(id) {
+  const a = apiAccounts.get(id);
+  return { ANTHROPIC_BASE_URL: proxy.url(id), ANTHROPIC_AUTH_TOKEN: proxy.token, ANTHROPIC_API_KEY: "", CLAUDE_CODE_OAUTH_TOKEN: "",
+    ANTHROPIC_MODEL: a.model, ANTHROPIC_SMALL_FAST_MODEL: a.model, ANTHROPIC_DEFAULT_HAIKU_MODEL: a.model,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" }; // nothing else goes to Anthropic's servers
+}
 const withAccount = (env, id = "") => {
   const add = accountEnv.get(id);
   if (add?.CLAUDE_CONFIG_DIR) linkConfig(add.CLAUDE_CONFIG_DIR); // what Claude Code added to ~/.claude since
@@ -264,7 +274,11 @@ class Chat {
   get folder() { return this.cwd || this.p.folder; }
   get edits() { return this.p.edits; }
   rel(file) { return this.p.rel(file); }
-  settings() { return { ...this.p.settings(), ...this.prefs(), account: this.account, accounts: this.p.accounts().map(({ id, label }) => ({ id, label })) }; }
+  settings() {
+    const api = this.p.isApi(this.account) && apiAccounts.get(this.account); // its own models replace Claude's in the menu
+    return { ...this.p.settings(), ...this.prefs(), account: this.account, accounts: this.p.accounts().map(({ id, label }) => ({ id, label })),
+      apiModels: api ? api.models : null, apiDefault: api ? api.model : null };
+  }
   // Model, effort, mode and account belong to the chat: a new one starts from the last picked, a reopened one gets its own back.
   prefs() {
     if (this._prefs) return this._prefs;
@@ -315,6 +329,15 @@ class Chat {
     return claude;
   }
 
+  // Ctrl+B in Claude Code's terminal: the running command (or all foreground ones, with no id) goes on in the
+  // background; its tool call returns at once and the reply continues. It shows under "Running in background".
+  async backgroundTasks(toolUseId) {
+    if (!this.busy || !this.claude) return;
+    const r = await this.claude.request({ subtype: "background_tasks", ...(toolUseId && { tool_use_id: toolUseId }) });
+    // false: it hadn't started yet (approval, hooks), or it already ended; the button comes back to try again
+    if (toolUseId && !r?.response?.backgrounded) this.post({ type: "backgroundRetry", id: toolUseId });
+  }
+
   // ---- Remote Control: this chat's CLI joins claude.ai/code and the Claude app (the CLI's own bridge) ----
 
   setRemote(on) {
@@ -339,7 +362,8 @@ class Chat {
       // the CLI's text, first line only (it can trail "undefinedundefined"). A setup-token account can only send
       // messages: Remote Control needs a full claude.ai login, so say that instead of the CLI's "run /login".
       const said = String(r.error || "").split("\n")[0].replace(/(undefined)+$/, "").trim();
-      const error = this.account && !this.p.isLogin(this.account) && /login|auth|401|403|rejected|scope/i.test(said)
+      const error = this.p.isApi(this.account) ? "Remote Control needs a Claude login; this chat uses an API account. Switch it to a Claude account first."
+        : this.account && !this.p.isLogin(this.account) && /login|auth|401|403|rejected|scope/i.test(said)
         ? `Remote Control needs a full login, and ${this.p.labelOf(this.account) || "this account"} was added with a token, which can only send messages. Add it again with Add account… → Full login.`
         : said || "Remote Control didn't start.";
       this.remote = { status: "error", error };
@@ -572,6 +596,8 @@ class Chat {
       const known = new Map(this.tasks.map((t) => [t.id, t]));
       for (const t of m.tasks || []) this.known.set(t.task_id, { type: t.task_type, description: t.description });
       this.setTasks((m.tasks || []).map((t) => known.get(t.task_id) || { id: t.task_id, type: t.task_type, description: t.description, start: Date.now() }));
+    } else if (m.subtype === "task_updated" && m.patch?.is_backgrounded && m.task_id) { // moved there later (Run in background)
+      this.background.add(m.task_id);
     } else if (m.subtype === "task_started" && m.is_backgrounded) {
       this.background.add(m.task_id);
       const t = this.tasks.find((x) => x.id === m.task_id);
@@ -878,7 +904,9 @@ class Chat {
     if (EDIT_TOOLS.has(req.tool_name)) {
       this.snapshot(file);
       const dirty = vscode.workspace.textDocuments?.some((d) => d.isDirty && d.uri.scheme === "file" && norm(d.uri.fsPath) === norm(file));
-      const risk = this.p.editRisk(file) // "commands ask first" has to hold for edits that run commands, whatever the policy
+      // Outside the folder, or a file that runs commands later: asks under every policy but Bypass, which trusts all.
+      // Unsaved changes in the editor still ask: saving them would clash with the edit, and one copy would be lost.
+      const risk = (policy === "bypass" ? "" : this.p.editRisk(file))
         || (dirty ? "You have unsaved changes in this file. Claude edits the saved copy, so it will clash with them; save or revert first" : "");
       if (!risk && (policy !== "ask" || this.allowEdits)) return allow();
       let diff = null;
@@ -1552,6 +1580,7 @@ class ChatProvider {
       case "switchAccount": return this.switchAccount(c);
       case "addAccount": return this.addAccount(null, c);
       case "useAccount": return this.useAccount(m.id || "", c);
+      case "backgroundTask": return c.backgroundTasks(m.id);
       case "setRemote": return c.setRemote(m.on);
       case "toggleRemote": return c.setRemote(!c.prefs().remote);
       case "openRemote": return c.remote?.url && vscode.env.openExternal(vscode.Uri.parse(c.remote.url));
@@ -1616,7 +1645,8 @@ class ChatProvider {
       if (!value && cur !== "off") this.state.update("browserMode", cur);
       return cfg.update("browser", value ? this.state.get("browserMode", "window") : "off", vscode.ConfigurationTarget.Global);
     }
-    this.state.update(key, value); // also the starting point for new chats
+    // also the starting point for new chats; an API's model or effort isn't one for Claude chats
+    if (!(this.isApi(c.account) && (key === "model" || key === "effort"))) this.state.update(key, value);
     if (["model", "effort", "ultracode", "mode", "account"].includes(key)) { c.prefs()[key] = value; c.savePrefs(); }
     if (key === "model" || key === "mode") c.syncSettings(); // the chat it was changed in (an editor tab's isn't the sidebar's)
   }
@@ -1742,11 +1772,11 @@ class ChatProvider {
     return c.loadSession(id);
   }
 
-  // ---- Claude accounts (Switch Claude Account): each chat picks its own ----
+  // ---- accounts (Switch Account): each chat picks its own ----
 
   accounts() { return this.state.get("accounts") || []; }
   labelOf(id) { return (id && this.accounts().find((a) => a.id === id)?.label) || ""; }
-  planOf(id) { return (id ? this.accounts().find((a) => a.id === id)?.plan : this.state.get("defaultPlan") ?? this.state.get("plan")) || ""; }
+  planOf(id) { if (this.isApi(id)) return "API"; return (id ? this.accounts().find((a) => a.id === id)?.plan : this.state.get("defaultPlan") ?? this.state.get("plan")) || ""; }
   // the chat on screen's: what the status bar and the commands show
   get plan() { return this.planOf(this.current().account); }
   get usage() { return this.usages[this.current().account] || null; }
@@ -1754,15 +1784,22 @@ class ChatProvider {
 
   accountDir(id) { return path.join(storageDir || os.tmpdir(), "accounts", id); }
   isLogin(id) { return this.accounts().find((a) => a.id === id)?.kind === "login"; }
+  isApi(id) { return !!id && this.accounts().find((a) => a.id === id)?.kind === "api"; }
 
-  // Every added account's way in: a full login's folder, or a setup token from VS Code's secret storage (one that's
-  // gone: its chats use Claude Code's login).
+  // Every added account's way in: a full login's folder, a setup token or an API key from VS Code's secret storage
+  // (one that's gone: its chats use Claude Code's login).
   async loadAccounts() {
     accountEnv.clear();
+    apiAccounts.clear();
     for (const a of this.accounts()) {
       if (a.kind === "login") { if (fs.existsSync(this.accountDir(a.id))) accountEnv.set(a.id, { CLAUDE_CONFIG_DIR: this.accountDir(a.id) }); continue; }
       const t = await this.context.secrets.get(`clawd.account.${a.id}`);
-      if (t) accountEnv.set(a.id, { CLAUDE_CODE_OAUTH_TOKEN: t });
+      if (!t) continue;
+      if (a.kind === "api") {
+        await proxy.start();
+        apiAccounts.set(a.id, { baseUrl: a.baseUrl, key: t, models: a.models || [], model: a.model });
+        accountEnv.set(a.id, apiEnv(a.id));
+      } else accountEnv.set(a.id, { CLAUDE_CODE_OAUTH_TOKEN: t });
     }
     for (const c of this.chats.values()) c.postSettings();
     this.updateUsage();
@@ -1771,6 +1808,8 @@ class ChatProvider {
   // Chat `c` moves to the account from its next message (send's restart check compares the account its CLI started
   // with); new chats start on it too. Usage and plan follow, as they're the account's.
   useAccount(id, c = this.current()) {
+    // Claude's model names mean nothing to an API, and its model names nothing to Claude: start from the default
+    if (this.isApi(id) || this.isApi(c.account)) c.prefs().model = "default";
     this.setSetting("account", id, c);
     c.postSettings();
     this.updateUsage();
@@ -1779,17 +1818,24 @@ class ChatProvider {
 
   async switchAccount(c = this.current()) {
     const remove = { iconPath: new vscode.ThemeIcon("trash"), tooltip: "Remove this account from Clawd" };
+    const refresh = { iconPath: new vscode.ThemeIcon("refresh"), tooltip: "Fetch this API's models again" };
     const mark = (id) => (c.account === id ? "$(check) " : "");
     const items = () => [
       { id: "", label: `${mark("")}Claude Code login`, description: this.planOf(""), detail: "The account `claude auth login` saved, as in the terminal" },
-      ...this.accounts().map((a) => ({ id: a.id, label: mark(a.id) + a.label, description: a.plan || "", buttons: [remove] })),
-      { id: "add", label: "$(add) Add account…", detail: "Sign in with another Claude subscription" },
+      ...this.accounts().map((a) => a.kind === "api"
+        ? { id: a.id, label: `${mark(a.id)}$(globe) ${a.label}`, description: `API · ${a.models?.length || 0} models · ${a.model}`, buttons: [refresh, remove] }
+        : { id: a.id, label: mark(a.id) + a.label, description: a.plan || "", buttons: [remove] }),
+      { id: "add", label: "$(add) Add account…", detail: "Another Claude subscription, or an OpenAI-compatible API" },
     ];
     const qp = vscode.window.createQuickPick();
-    qp.title = `Claude account for ${c.title ? `"${c.title}"` : "this chat"}`;
+    qp.title = `Account for ${c.title ? `"${c.title}"` : "this chat"}`;
     qp.placeholder = "This chat uses it from its next message; new chats start on it too";
     qp.items = items();
-    qp.onDidTriggerItemButton(async ({ item }) => { await this.removeAccount(item.id); qp.items = items(); });
+    qp.onDidTriggerItemButton(async ({ item, button }) => {
+      if (button === refresh) await this.refreshModels(item.id);
+      else await this.removeAccount(item.id);
+      qp.items = items();
+    });
     qp.onDidAccept(() => {
       const it = qp.selectedItems[0];
       qp.hide();
@@ -1804,13 +1850,16 @@ class ChatProvider {
   // token; it's pasted here once and kept in VS Code's secret storage. `again`: a new token for an account already added.
   async addAccount(again = null, c = this.current()) {
     if (again?.kind === "login") return this.addLoginAccount(again, c);
+    if (again?.kind === "api") return this.addApiAccount(again, c);
     if (!again) {
       const kind = await vscode.window.showQuickPick([
-        { label: "$(account) Full login", description: "recommended", detail: "Signs in the way Claude Code does: Remote Control and the usage page work", kind: "login" },
-        { label: "$(key) Token", description: "claude setup-token", detail: "A long-lived token you paste in: chatting only, no Remote Control", kind: "token" },
-      ], { title: "Add a Claude account", placeHolder: "How should this account sign in?" });
+        { label: "$(account) Full login", description: "recommended", detail: "Another Claude subscription, signed in the way Claude Code does: Remote Control and the usage page work", kind: "login" },
+        { label: "$(key) Token", description: "claude setup-token", detail: "A Claude subscription by a long-lived token you paste in: chatting only, no Remote Control", kind: "token" },
+        { label: "$(globe) OpenAI-compatible API", description: "base URL + API key", detail: "Any API with /chat/completions and /models; Clawd fetches its models", kind: "api" },
+      ], { title: "Add an account", placeHolder: "Which kind of account?" });
       if (!kind) return false;
       if (kind.kind === "login") return this.addLoginAccount(null, c);
+      if (kind.kind === "api") return this.addApiAccount(null, c);
     }
     // in a shell, not as the terminal's own process: VS Code closes that terminal the moment setup-token exits,
     // taking the printed token with it before it can be copied
@@ -1879,6 +1928,52 @@ class ChatProvider {
     return this.accountAdded(id, label, c);
   }
 
+  // An OpenAI-compatible API: base URL and key, its models fetched from {baseUrl}/models, one picked as the default.
+  // The key stays in VS Code's secret storage; chats reach the API through the local translator. `again`: a new key.
+  async addApiAccount(again = null, c = this.current()) {
+    const baseUrl = again?.baseUrl || (await vscode.window.showInputBox({
+      title: "OpenAI-compatible API (1/3): base URL", ignoreFocusOut: true, placeHolder: "https://api.example.com/v1",
+      prompt: "The URL before /chat/completions and /models",
+      validateInput: (v) => (/^https?:\/\/\S+$/.test(v.trim()) ? null : "A URL starting with https:// (or http:// for a local server)"),
+    }))?.trim().replace(/\/+$/, "");
+    if (!baseUrl) return false;
+    const key = (await vscode.window.showInputBox({ title: `${again ? `New key for ${again.label}` : "OpenAI-compatible API (2/3)"}: API key`, password: true, ignoreFocusOut: true,
+      prompt: `The key for ${baseUrl} (sent only there). Leave empty if it needs none.` }))?.trim();
+    if (key == null) return false;
+    let models;
+    try {
+      models = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Clawd: fetching models from ${baseUrl}…` }, () => fetchModels(baseUrl, key));
+    } catch (e) { return void vscode.window.showErrorMessage(`Clawd: ${baseUrl}/models didn't answer with models (${e.message}). Check the URL and key.`); }
+    if (!models.length) return void vscode.window.showErrorMessage(`Clawd: ${baseUrl}/models lists no models.`);
+    const pick = await vscode.window.showQuickPick(models.map((m) => ({ label: m, picked: m === again?.model })),
+      { title: `OpenAI-compatible API (3/3): default model (${models.length} found)`, placeHolder: "The model new chats on this account use; the model menu lists the rest" });
+    if (!pick) return false;
+    const list = this.accounts(), id = again?.id || require("crypto").randomUUID().slice(0, 8);
+    let label = again?.label;
+    if (!label) {
+      label = (await vscode.window.showInputBox({ title: "Name this account", value: new URL(baseUrl).host, ignoreFocusOut: true }))?.trim() || new URL(baseUrl).host;
+    }
+    await this.context.secrets.store(`clawd.account.${id}`, key);
+    const entry = { id, label, kind: "api", baseUrl, models, model: pick.label };
+    await this.state.update("accounts", again ? list.map((a) => (a.id === id ? entry : a)) : [...list, entry]);
+    await proxy.start();
+    apiAccounts.set(id, { baseUrl, key, models, model: pick.label });
+    accountEnv.set(id, apiEnv(id));
+    return this.accountAdded(id, label, c);
+  }
+
+  async refreshModels(id) {
+    const a = this.accounts().find((x) => x.id === id), api = apiAccounts.get(id);
+    if (a?.kind !== "api" || !api) return;
+    try {
+      const models = await fetchModels(a.baseUrl, api.key);
+      api.models = models;
+      await this.state.update("accounts", this.accounts().map((x) => (x.id === id ? { ...x, models } : x)));
+      for (const c of this.chats.values()) if (c.account === id) c.postSettings();
+      vscode.window.showInformationMessage(`Clawd: ${a.label} has ${models.length} models.`);
+    } catch (e) { vscode.window.showErrorMessage(`Clawd: couldn't fetch ${a.label}'s models (${e.message}).`); }
+  }
+
   // The plan the CLI reported, kept with the account it belongs to.
   savePlan(plan, id) {
     if (!id) return this.state.update("defaultPlan", plan);
@@ -1891,6 +1986,7 @@ class ChatProvider {
     await this.context.secrets.delete(`clawd.account.${id}`);
     await this.state.update("accounts", this.accounts().filter((a) => a.id !== id));
     accountEnv.delete(id);
+    apiAccounts.delete(id);
     delete this.usages[id];
     if (this.state.get("account") === id) await this.state.update("account", "");
     for (const c of this.chats.values()) c.postSettings();
@@ -1988,6 +2084,7 @@ class ChatProvider {
     this.fetchingUsage.add(id);
     this.post({ type: "usageLoading", on: true }); // the usage card's skeleton
     try {
+      if (this.isApi(id)) return; // an API has no plan limits to read
       if (id && !this.isLogin(id)) return await this.probeUsage(id); // a setup token can't read the usage endpoint (inference scope only)
       const dir = id ? this.accountDir(id) : process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
       const auth = JSON.parse(fs.readFileSync(path.join(dir, ".credentials.json"), "utf8")).claudeAiOauth;
@@ -3136,6 +3233,9 @@ function activate(context) {
     vscode.commands.registerCommand("clawd.switchAccount", () => provider.switchAccount()),
     // hides the sidebar chat on screen from the tab row (an editor tab holds one chat: nothing to hide there)
     vscode.commands.registerCommand("clawd.toggleHideChat", () => (provider.view?.webview)?.postMessage({ type: "toggleHideTab" })),
+    vscode.commands.registerCommand("clawd.nextTab", () => provider.view?.webview.postMessage({ type: "cycleTab", dir: 1 })),
+    vscode.commands.registerCommand("clawd.prevTab", () => provider.view?.webview.postMessage({ type: "cycleTab", dir: -1 })),
+    vscode.commands.registerCommand("clawd.backgroundTasks", () => provider.current().backgroundTasks()),
     vscode.commands.registerCommand("clawd.toggleRemoteControl", () => { const c = provider.current(); c.setRemote(!c.prefs().remote); }),
     vscode.commands.registerCommand("clawd.addContext", () => provider.pickContext()),
     vscode.commands.registerCommand("clawd.addToChat", (uri, uris) => provider.addUris(uris?.length ? uris : uri ? [uri] : [])),
